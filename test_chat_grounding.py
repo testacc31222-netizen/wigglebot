@@ -26,6 +26,19 @@ class ChatGroundingTests(unittest.TestCase):
         self.assertIn("no fixed ETA", answer)
         self.assertNotIn("#welcome", answer)
 
+    def test_application_status_uses_site_not_fake_command(self):
+        answer = bot.grounded_reply("how do i check my application status?")
+        self.assertIsNotNone(answer)
+        self.assertIn(bot.APPLICATIONS_URL, answer)
+        self.assertIn("signing in", answer)
+        bad = ("Hey! Usually staff reviews apps in a few days. You can check the status "
+               "with the !status command or drop by the verify channel and a mod will let "
+               "you know. Hang tight!")
+        fixed = bot.ground_ai_answer(bad)
+        self.assertIn(bot.APPLICATIONS_URL, fixed)
+        self.assertNotIn("!status", fixed)
+        self.assertNotIn("verify channel", fixed)
+
     def test_fake_and_wrong_prefix_commands(self):
         self.assertEqual(bot.grounded_reply("do you have !whois?"),
                          "I don't have a !whois command - the real one is .whois.")

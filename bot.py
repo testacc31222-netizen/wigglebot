@@ -1386,6 +1386,8 @@ def chat_guide() -> str:
         "real alias of " + PREFIX + "userinfo, but only with the " + PREFIX + " prefix. "
         "Applications: staff and content creator applications are at " + APPLICATIONS_URL +
         ". Give that exact link when asked where to apply. "
+        "Application status: users check it by signing in at that site and viewing their "
+        "account - there is no status command and no verify channel for it. "
         "Application timing: staff read applications when they have time. There is no fixed "
         "review time or ETA - never promise a specific day, hour, or guaranteed acceptance. "
         "Never claim to have a live member counter or that counts are shown in #welcome. "
@@ -1605,19 +1607,28 @@ def sanitize_mentions(text: str) -> str:
     return text
 
 
+def application_status_reply() -> str:
+    return ("Check your application status by signing in at " + APPLICATIONS_URL +
+            " - your account shows your applications and staff messages.")
+
+
 def grounded_reply(text: str) -> str | None:
     import re as _re
     if not text or not text.strip():
         return None
     low = " " + text.lower().strip() + " "
-    if ("application" in low or " my app " in low or " apply " in low) and any(
-            w in low for w in ("when", "how long", "read", "review", "status",
-                               "accepted", "accept", "checked")):
+    apply_intent = any(w in low for w in ("apply", "application", "sign up", "signup"))
+    if apply_intent and any(w in low for w in (
+            "where", "link", "site", "url", "staff", "content creator", "moderator")):
+        return "Apply for staff or content creator here: " + APPLICATIONS_URL
+    app_context = ("application" in low or " my app " in low or " apply " in low)
+    if app_context and any(w in low for w in ("status", "check", "checked", "see", "view")):
+        return application_status_reply()
+    if app_context and any(w in low for w in (
+            "when", "how long", "read", "review", "accepted", "accept")):
         return ("Staff read applications when they have time - there's no fixed ETA or "
                 "guaranteed acceptance, so just be patient.")
-    if any(w in low for w in ("apply", "application", "sign up", "signup")) and any(
-            w in low for w in ("where", "link", "site", "url", "staff", "content creator",
-                               "moderator", "apply", "application")):
+    if apply_intent:
         return "Apply for staff or content creator here: " + APPLICATIONS_URL
     bad = _re.findall(r"(?<![\w])[!/$]([a-z][a-z0-9_]*)", text)
     if bad:
@@ -1643,6 +1654,15 @@ def ground_ai_answer(answer: str) -> str:
     import re as _re
     if not answer:
         return answer
+    low = answer.lower()
+    app_words = ("application", " apps ", "app status", "my app")
+    if any(w in low for w in app_words) and any(w in low for w in (
+            "!status", "status command", "check the status", "check your status",
+            "verify channel", "mod will let you know")):
+        return application_status_reply()
+    if "live counter" in low or ("#welcome" in low and any(
+            t in low for t in ("member", "count", "people"))):
+        return "I don't have a live member counter."
     names = command_names()
     for bad in _re.findall(r"(?<![\w])[!/$]([a-z][a-z0-9_]*)", answer):
         if bad.lower() in names:
@@ -1651,10 +1671,6 @@ def ground_ai_answer(answer: str) -> str:
     for cand in _re.findall(r"(?<![\w])\.([a-z][a-z0-9_]*)", answer):
         if cand.lower() not in names:
             return "I don't have that command."
-    low = answer.lower()
-    if "live counter" in low or ("#welcome" in low and any(
-            t in low for t in ("member", "count", "people"))):
-        return "I don't have a live member counter."
     return answer
 
 
