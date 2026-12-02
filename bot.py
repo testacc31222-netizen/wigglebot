@@ -1148,7 +1148,8 @@ MOOD_PROMPTS = {
 
 def system_for(guild_id: int | None) -> str:
     mood = get_config(guild_id).get("bot_mood", "chill") if guild_id else "chill"
-    return f"{AI_SYSTEM} {MOOD_PROMPTS.get(mood, MOOD_PROMPTS['chill'])}"
+    return (f"{AI_SYSTEM} {chat_guide()} "
+            f"{MOOD_PROMPTS.get(mood, MOOD_PROMPTS['chill'])}")
 
 REFUSALS = ("i'm sorry", "i am sorry", "sorry, i can't", "sorry but i can",
             "i can't help", "i cannot help",
@@ -1322,6 +1323,74 @@ UA = {"User-Agent": "WigglesworthBot/1.0 (Discord guild bot)"}
 SELF_TOPICS = ("rank", "level", " xp", "raid", "lockdown", "ban", "verify",
                "help", "command", "thank", "bye", "hello", " hey ", " hi ",
                "who are you", "your name", "how are you")
+
+APPLICATIONS_URL = os.getenv(
+    "APPLICATIONS_URL",
+    "https://wigglesworth-applications.testacc31222.workers.dev/signin",
+).strip()
+
+FRIENDLY_COMMANDS = {
+    "help": "list commands",
+    "helpme": "quick help",
+    "verify": "verify yourself",
+    "rank": "your level and XP",
+    "leaderboard": "top members by XP",
+    "userinfo": "look up a member",
+    "whois": "same as userinfo",
+    "afk": "set an AFK reason",
+    "8ball": "ask the 8-ball",
+    "rps": "rock paper scissors",
+    "roll": "roll dice",
+    "flip": "flip a coin",
+    "trivia": "play trivia",
+    "story": "continue the story",
+    "compliment": "compliment a member",
+    "ask": "ask me anything",
+    "speak": "make me talk",
+    "voice": "voice chat controls",
+    "vcjoin": "join your voice channel",
+    "vcleave": "leave voice",
+    "chaton": "turn my chat replies on",
+    "chatoff": "turn my chat replies off",
+    "mood": "change my mood",
+}
+
+
+def command_names() -> set[str]:
+    names: set[str] = set()
+    try:
+        for c in bot.commands:
+            names.add(c.name.lower())
+            names.update(a.lower() for a in (c.aliases or ()))
+            for sub in (getattr(c, "commands", None) or []):
+                names.add(sub.name.lower())
+    except Exception:
+        pass
+    return names
+
+
+def chat_guide() -> str:
+    names = command_names()
+    all_commands = ", ".join(PREFIX + n for n in sorted(names))
+    handy = ", ".join(
+        f"{PREFIX}{n} ({desc})" for n, desc in FRIENDLY_COMMANDS.items()
+        if n in names
+    )
+    return (
+        "REAL COMMANDS ONLY. The prefix is " + PREFIX + " - never '!', '/' or '$'. "
+        "Commands I actually have: " + all_commands + ". "
+        "Handy ones: " + handy + ". "
+        "If someone asks about a command that is not in that list, or uses the wrong "
+        "prefix such as '!whois', say I don't have that command. Never invent a command, "
+        "never guess, and never suggest a similar fake command. " + PREFIX + "whois is a "
+        "real alias of " + PREFIX + "userinfo, but only with the " + PREFIX + " prefix. "
+        "Applications: staff and content creator applications are at " + APPLICATIONS_URL +
+        ". Give that exact link when asked where to apply. "
+        "Application timing: staff read applications when they have time. There is no fixed "
+        "review time or ETA - never promise a specific day, hour, or guaranteed acceptance. "
+        "Never claim to have a live member counter or that counts are shown in #welcome. "
+        "Never claim you performed a moderation action."
+    )
 
 
 def _fallback_reply(author_name: str, text: str) -> str:
@@ -1536,6 +1605,59 @@ def sanitize_mentions(text: str) -> str:
     return text
 
 
+def grounded_reply(text: str) -> str | None:
+    import re as _re
+    if not text or not text.strip():
+        return None
+    low = " " + text.lower().strip() + " "
+    if ("application" in low or " my app " in low or " apply " in low) and any(
+            w in low for w in ("when", "how long", "read", "review", "status",
+                               "accepted", "accept", "checked")):
+        return ("Staff read applications when they have time - there's no fixed ETA or "
+                "guaranteed acceptance, so just be patient.")
+    if any(w in low for w in ("apply", "application", "sign up", "signup")) and any(
+            w in low for w in ("where", "link", "site", "url", "staff", "content creator",
+                               "moderator", "apply", "application")):
+        return "Apply for staff or content creator here: " + APPLICATIONS_URL
+    bad = _re.findall(r"(?<![\w])[!/$]([a-z][a-z0-9_]*)", text)
+    if bad:
+        name = bad[0].lower()
+        if name in command_names():
+            return f"I don't have a !{bad[0]} command - the real one is {PREFIX}{name}."
+        return "I don't have that command."
+    named = _re.search(
+        r"\b(?:do you have|is there|can you|what is|use)\s+(?:a\s+)?([a-z][a-z0-9_]*)\s+command\b",
+        low,
+    )
+    if named and named.group(1) not in command_names():
+        return "I don't have that command."
+    dots = _re.findall(r"(?<![\w])\.([a-z][a-z0-9_]*)", text)
+    if dots and any(t in low for t in ("command", "?", "do you have", "is there")):
+        for cand in dots:
+            if cand.lower() not in command_names():
+                return "I don't have that command."
+    return None
+
+
+def ground_ai_answer(answer: str) -> str:
+    import re as _re
+    if not answer:
+        return answer
+    names = command_names()
+    for bad in _re.findall(r"(?<![\w])[!/$]([a-z][a-z0-9_]*)", answer):
+        if bad.lower() in names:
+            return f"I don't have a !{bad} command - use {PREFIX}{bad.lower()} instead."
+        return "I don't have that command."
+    for cand in _re.findall(r"(?<![\w])\.([a-z][a-z0-9_]*)", answer):
+        if cand.lower() not in names:
+            return "I don't have that command."
+    low = answer.lower()
+    if "live counter" in low or ("#welcome" in low and any(
+            t in low for t in ("member", "count", "people"))):
+        return "I don't have a live member counter."
+    return answer
+
+
 def contains_mass_ping(text: str) -> bool:
     """True if raw user text tries to ping everyone/here/roles."""
     import re as _re
@@ -1643,31 +1765,36 @@ async def chat_reply(message: discord.Message) -> None:
         return
     try:
         async with message.channel.typing():
-            answer = await ai_reply(message.channel.id, message.author.display_name, text,
-                                      message.guild.id)
-            if answer is not None and is_blocked_topic(answer):
-                answer = random.choice(BLOCKED_REPLY)
-            if (answer and get_config(message.guild.id).get("bot_mood") == "savage"
-                    and any(p in answer.lower() for p in CLEAN_TALK)):
-                answer = random.choice(SAVAGE_SWEAR_LINES)
-            if (answer and get_config(message.guild.id).get("bot_mood") == "savage"
-                    and any(p in answer.lower() for p in PREACHY)):
-                answer = random.choice(SAVAGE_COMEBACKS).format(
-                    n=message.author.display_name)
-            if (answer and get_config(message.guild.id).get("bot_mood") == "savage"
-                    and any(p in answer.lower() for p in NICE_TALK)):
-                answer = random.choice(SAVAGE_COMEBACKS).format(
-                    n=message.author.display_name)
-            if answer is None or is_refusal(answer):
-                base = _fallback_reply(message.author.display_name, text)
-                low_q = (" " + text.lower() + " ")
-                if looks_like_question(text) and not any(t in low_q for t in SELF_TOPICS):
-                    found = await web_search_answer(text)
-                    answer = f"looked it up:\n{found}" if found else base
-                else:
-                    answer = base
-            if not answer or not answer.strip():
-                answer = _fallback_reply(message.author.display_name, text)
+            grounded = grounded_reply(text)
+            if grounded is not None:
+                answer = grounded
+            else:
+                answer = await ai_reply(message.channel.id, message.author.display_name, text,
+                                        message.guild.id)
+                if answer is not None and is_blocked_topic(answer):
+                    answer = random.choice(BLOCKED_REPLY)
+                if (answer and get_config(message.guild.id).get("bot_mood") == "savage"
+                        and any(p in answer.lower() for p in CLEAN_TALK)):
+                    answer = random.choice(SAVAGE_SWEAR_LINES)
+                if (answer and get_config(message.guild.id).get("bot_mood") == "savage"
+                        and any(p in answer.lower() for p in PREACHY)):
+                    answer = random.choice(SAVAGE_COMEBACKS).format(
+                        n=message.author.display_name)
+                if (answer and get_config(message.guild.id).get("bot_mood") == "savage"
+                        and any(p in answer.lower() for p in NICE_TALK)):
+                    answer = random.choice(SAVAGE_COMEBACKS).format(
+                        n=message.author.display_name)
+                if answer is None or is_refusal(answer):
+                    base = _fallback_reply(message.author.display_name, text)
+                    low_q = (" " + text.lower() + " ")
+                    if looks_like_question(text) and not any(t in low_q for t in SELF_TOPICS):
+                        found = await web_search_answer(text)
+                        answer = f"looked it up:\n{found}" if found else base
+                    else:
+                        answer = base
+                if not answer or not answer.strip():
+                    answer = _fallback_reply(message.author.display_name, text)
+                answer = ground_ai_answer(answer)
             if is_blocked_topic(answer):
                 answer = random.choice(BLOCKED_REPLY)
             answer = mood_wrap(sanitize_mentions(answer), message.guild.id)
@@ -4480,8 +4607,12 @@ async def cmd_ask(ctx: commands.Context, *, question: str = "") -> None:
     elif ask_savage and talking_crazy(ask_low):
         answer = random.choice(CRAZY_COMEBACKS).format(n=ctx.author.display_name)
     else:
-        answer = await ai_reply(ctx.channel.id, ctx.author.display_name, question,
-                                ctx.guild.id if ctx.guild else None)
+        grounded = grounded_reply(question)
+        if grounded is not None:
+            answer = grounded
+        else:
+            answer = await ai_reply(ctx.channel.id, ctx.author.display_name, question,
+                                    ctx.guild.id if ctx.guild else None)
     if (answer and ctx.guild and get_config(ctx.guild.id).get("bot_mood") == "savage"
             and any(p in answer.lower() for p in CLEAN_TALK)):
         answer = random.choice(SAVAGE_SWEAR_LINES)
@@ -4501,6 +4632,7 @@ async def cmd_ask(ctx: commands.Context, *, question: str = "") -> None:
             answer = base
     if not answer or not answer.strip():
         answer = _fallback_reply(ctx.author.display_name, question)
+    answer = ground_ai_answer(answer)
     if is_blocked_topic(answer):
         answer = random.choice(BLOCKED_REPLY)
     answer = mood_wrap(sanitize_mentions(answer),
