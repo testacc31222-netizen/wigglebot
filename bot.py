@@ -960,6 +960,16 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
 lobby_owned: dict[int, set[int]] = defaultdict(set)
 
 
+def should_auto_chat(message, cfg: dict) -> bool:
+    if not cfg.get("chat_enabled", True):
+        return False
+    content = (message.content or "").strip()
+    if not content or content.startswith(PREFIX):
+        return False
+    cid = cfg.get("chat_channel_id")
+    return cid is not None and getattr(message.channel, "id", None) == cid
+
+
 @bot.event
 async def on_message(message: discord.Message) -> None:
     if message.guild is None:
@@ -1058,10 +1068,11 @@ async def on_message(message: discord.Message) -> None:
     if raid_active.get(message.guild.id):
         await bot.process_commands(message)
         return  # no XP farming during lockdown
-    if bot.user and bot.user.mentioned_in(message):
+    content = (message.content or "")
+    if ((should_auto_chat(message, cfg) and bot.user is not None)
+            or (bot.user and bot.user.mentioned_in(message))):
         if cfg.get("chat_enabled", True):
             await chat_reply(message)
-    content = (message.content or "")
     if not content.startswith(PREFIX):
         await help_responder(message)
         if cfg.get("chat_enabled", True):

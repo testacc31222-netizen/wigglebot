@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace as NS
 
 import bot
 
@@ -74,6 +75,20 @@ class ChatGroundingTests(unittest.TestCase):
         self.assertIn(".whois", guide)
         self.assertIn("no fixed", guide)
         self.assertIn("never '!'", guide)
+
+
+class AutoChatTests(unittest.TestCase):
+    def test_auto_chat_only_in_configured_channel(self):
+        msg = NS(content="hello there", channel=NS(id=123))
+        self.assertTrue(bot.should_auto_chat(msg, {"chat_channel_id": 123}))
+        self.assertFalse(bot.should_auto_chat(msg, {"chat_channel_id": 999}))
+        self.assertFalse(bot.should_auto_chat(msg, {}))
+        self.assertFalse(bot.should_auto_chat(
+            msg, {"chat_channel_id": 123, "chat_enabled": False}))
+        self.assertFalse(bot.should_auto_chat(
+            NS(content=".rank", channel=NS(id=123)), {"chat_channel_id": 123}))
+        self.assertFalse(bot.should_auto_chat(
+            NS(content="   ", channel=NS(id=123)), {"chat_channel_id": 123}))
 
 
 if __name__ == "__main__":
