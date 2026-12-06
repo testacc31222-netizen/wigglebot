@@ -55,6 +55,27 @@ XP_FILE = DATA_DIR / "xp.json"
 AFK_FILE = DATA_DIR / "afk.json"
 RR_FILE = DATA_DIR / "rolemenus.json"
 WARN_FILE = DATA_DIR / "warnings.json"
+TICKET_FILE = DATA_DIR / "tickets.json"
+
+
+def _load_tickets() -> dict:
+    if TICKET_FILE.exists():
+        try:
+            d = json.loads(TICKET_FILE.read_text(encoding="utf-8"))
+            return d if isinstance(d, dict) else {}
+        except (json.JSONDecodeError, OSError):
+            pass
+    return {}
+
+
+def _save_tickets() -> None:
+    try:
+        TICKET_FILE.write_text(json.dumps(ticket_data, indent=2), encoding="utf-8")
+    except OSError as exc:
+        print(f"[tickets] save failed: {exc}")
+
+
+ticket_data: dict = _load_tickets()
 
 # persistent per-user message counters (messages.json) — batched writes
 stats.configure(DATA_DIR)
@@ -296,6 +317,11 @@ DEFAULT_GUILD_CONFIG = {
     "verify_enabled": False,
     "abuse_role_id": None,      # role pinged by .abuse (steal-a-brainrot admin abuse)
     "abuse_channel_id": None,   # channel the abuse ping goes to (blank = where used)
+    # --- Discord ticket system ---
+    "ticket_enabled": True,
+    "ticket_channel_id": None,   # where ticket threads are created + panel is posted
+    "ticket_staff_role_id": None,  # staff role added to new ticket threads
+    "ticket_log_channel_id": None,  # transcripts posted here on close
     "welcome_channel_id": None,
     "goodbye_channel_id": None,
     # --- leveling (additive; old installs merge these automatically)
@@ -793,6 +819,7 @@ async def on_ready() -> None:
             print(f"[creator] site sync failed: {type(exc).__name__}: {exc}")
     asyncio.create_task(_creator_sync())
     bot.add_view(VerifyView())  # keep the ✅ button alive across restarts
+    bot.add_view(TicketPanelView())  # keep the ticket button alive across restarts
     rr_register_saved()  # re-arm role menus (defined below, resolved at runtime)
     if not qotd_loop.is_running():
         qotd_loop.start()
@@ -4112,7 +4139,247 @@ async def cmd_rolemenu(ctx: commands.Context, *args: str) -> None:
                                "it survives restarts.", "Role menu posted"))
 
 
-# ---------- tickets removed ----------
+# ---------- tickets ----------
+
+def _ticket_store(guild_id: int) -> dict:
+    key = str(guild_id)
+    store = ticket_data.setdefault(key, {"seq": 0, "tickets": {}})
+    store.setdefault("seq", 0)
+    store.setdefault("tickets", {})
+    return store
+
+
+def _ticket_is_staff(member, cfg: dict) -> bool:
+    if member.id in OWNER_IDS:
+        return True
+    try:
+        if member.guild_permissions.administrator or member.guild_permissions.manage_guild:
+            return True
+    except Exception:
+        pass
+    rid = cfg.get("ticket_staff_role_id")
+    return bool(rid and any(getattr(r, "id", None) == rid for r in member.roles))
+
+
+def _find_ticket(guild_id: int, channel_id: int):
+    for num, rec in _ticket_store(guild_id)["tickets"].items():
+        if rec.get("channel_id") == channel_id:
+            return num, rec
+    return None
+
+
+async def _ticket_create(guild, user, subject: str, fallback_channel=None):
+    cfg = get_config(guild.id)
+    if not cfg.get("ticket_enabled", True):
+        return None, "Tickets are disabled."
+    ch = guild.get_channel(cfg.get("ticket_channel_id") or 0)
+    if ch is None and fallback_channel is not None:
+        ch = fallback_channel
+    if isinstance(ch, discord.Thread):
+        ch = ch.parent
+    if not isinstance(ch, discord.TextChannel):
+        return None, "No ticket channel is set up. Ask staff to run `.ticketsetup #channel @role`."
+    store = _ticket_store(guild.id)
+    store["seq"] = int(store.get("seq", 0)) + 1
+    num = store["seq"]
+    subject = " ".join((subject or "Support").split())[:60] or "Support"
+    import re as _re
+    safe = _re.sub(r"[^a-z0-9-]+", "-", subject.lower()).strip("-")[:30] or "ticket"
+    try:
+        thread = await ch.create_thread(
+            name=f"ticket-{num:04d}-{safe}",
+            type=discord.ChannelType.private_thread,
+            reason=f"Ticket #{num:04d} opened by {user}",
+        )
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        store["seq"] -= 1
+        return None, f"I couldn't create the ticket thread: {exc}"
+    try:
+        await thread.add_user(user)
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+    role = guild.get_role(cfg.get("ticket_staff_role_id") or 0)
+    if role is not None:
+        added = 0
+        for m in list(role.members)[:50]:
+            if getattr(m, "id", 0) in (getattr(user, "id", 0), getattr(bot.user, "id", 0)):
+                continue
+            try:
+                await thread.add_user(m)
+                added += 1
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+    store["tickets"][f"{num:04d}"] = {
+        "channel_id": thread.id, "owner_id": user.id, "subject": subject,
+        "status": "open", "created": time.time(), "closed": None, "closer": None,
+    }
+    _save_tickets()
+    em = ui.embed(
+        f"Ticket #{num:04d} - {subject}",
+        f"{user.mention} opened a ticket. Staff will be with you shortly.\n"
+        f"Use `{PREFIX}ticketclose` to close it.",
+        "info",
+    )
+    try:
+        await thread.send(embed=em, allowed_mentions=discord.AllowedMentions(users=True))
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+    track(guild.id, "ticket", action="open", number=num)
+    await send_log(guild, f"Ticket #{num:04d} opened by {user} (`{user.id}`): {subject}")
+    return thread, None
+
+
+async def _ticket_close(guild, channel, user, reason: str = "") -> str | None:
+    found = _find_ticket(guild.id, channel.id)
+    if not found:
+        return "This isn't a ticket thread."
+    num, rec = found
+    cfg = get_config(guild.id)
+    if rec.get("status") == "closed":
+        return "That ticket is already closed."
+    if not (rec.get("owner_id") == user.id or _ticket_is_staff(user, cfg)):
+        return "Only the ticket owner or staff can close this ticket."
+    rec["status"] = "closed"
+    rec["closed"] = time.time()
+    rec["closer"] = user.id
+    rec["reason"] = (reason or "")[:200]
+    _save_tickets()
+    owner = guild.get_member(rec.get("owner_id") or 0)
+    transcript = (
+        f"Ticket #{num} - {rec.get('subject', 'Support')}\n"
+        f"Opened by: {owner or rec.get('owner_id')}\n"
+        f"Closed by: {user} (`{user.id}`)\n"
+        f"Reason: {rec.get('reason') or 'none'}"
+    )
+    logch = guild.get_channel(cfg.get("ticket_log_channel_id") or 0)
+    if logch is not None:
+        try:
+            await logch.send(transcript[:1900])
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+    try:
+        await channel.send(embed=ui.ok(f"Ticket #{num} closed by {user}.", "Ticket closed"))
+        await channel.edit(locked=True, archived=True, reason=f"Ticket closed by {user}")
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+    track(guild.id, "ticket", action="close", number=num)
+    await send_log(guild, f"Ticket #{num} closed by {user} (`{user.id}`)")
+    return None
+
+
+class TicketModal(discord.ui.Modal, title="Open a ticket"):
+    subject = discord.ui.TextInput(
+        label="Subject", placeholder="What do you need help with?", max_length=80)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        thread, err = await _ticket_create(
+            interaction.guild, interaction.user, self.subject.value, interaction.channel)
+        if err:
+            await interaction.response.send_message(err, ephemeral=True)
+        else:
+            await interaction.response.send_message(f"Ticket opened: {thread.mention}", ephemeral=True)
+
+
+class TicketPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Open a ticket", style=discord.ButtonStyle.primary,
+                       custom_id="wigglesworth_ticket_open")
+    async def open_ticket(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_modal(TicketModal())
+
+
+@bot.command(name="ticket")
+async def cmd_ticket(ctx: commands.Context, *, subject: str = "") -> None:
+    thread, err = await _ticket_create(ctx.guild, ctx.author, subject, ctx.channel)
+    if err:
+        await ctx.send(embed=ui.err(err))
+        return
+    await ctx.send(embed=ui.ok(f"Ticket opened: {thread.mention}", "Ticket"))
+
+
+@bot.command(name="ticketsetup")
+@owner_or_admin()
+async def cmd_ticketsetup(ctx: commands.Context, *, args: str = "") -> None:
+    chans = list(ctx.message.channel_mentions)
+    roles = list(ctx.message.role_mentions)
+    if not chans or not roles:
+        await ctx.send(embed=ui.info(
+            f"Usage: `{PREFIX}ticketsetup #ticket-channel @StaffRole [#log-channel]`",
+            "Ticket setup"))
+        return
+    ch, role = chans[0], roles[0]
+    logch = chans[1] if len(chans) > 1 else None
+    update_config(
+        ctx.guild.id,
+        ticket_enabled=True,
+        ticket_channel_id=ch.id,
+        ticket_staff_role_id=role.id,
+        ticket_log_channel_id=logch.id if logch is not None else None,
+    )
+    await ctx.send(embed=ui.ok(
+        f"Tickets set up in {ch.mention} with staff role {role.mention}."
+        + (f" Transcripts go to {logch.mention}." if logch is not None else ""),
+        "Ticket setup"))
+
+
+@bot.command(name="ticketpanel")
+@owner_or_admin()
+async def cmd_ticketpanel(ctx: commands.Context) -> None:
+    cfg = get_config(ctx.guild.id)
+    ch = ctx.guild.get_channel(cfg.get("ticket_channel_id") or 0) or ctx.channel
+    try:
+        await ch.send(embed=ui.info(
+            "Need help? Open a private ticket and staff will jump in.", "Support tickets"),
+            view=TicketPanelView())
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        await ctx.send(embed=ui.err(f"I couldn't post the panel: {exc}"))
+        return
+    await ctx.send(embed=ui.ok(f"Ticket panel posted in {ch.mention}.", "Ticket panel"))
+
+
+@bot.command(name="ticketclose")
+async def cmd_ticketclose(ctx: commands.Context, *, reason: str = "") -> None:
+    err = await _ticket_close(ctx.guild, ctx.channel, ctx.author, reason)
+    if err:
+        await ctx.send(embed=ui.err(err))
+
+
+@bot.command(name="ticketlist")
+async def cmd_ticketlist(ctx: commands.Context) -> None:
+    cfg = get_config(ctx.guild.id)
+    if not _ticket_is_staff(ctx.author, cfg):
+        await ctx.send(embed=ui.err("Only staff can list tickets."))
+        return
+    store = _ticket_store(ctx.guild.id)
+    open_tickets = [(n, r) for n, r in store["tickets"].items() if r.get("status") == "open"]
+    if not open_tickets:
+        await ctx.send(embed=ui.info("No open tickets.", "Tickets"))
+        return
+    lines = []
+    for n, r in open_tickets[-15:]:
+        ch = ctx.guild.get_channel(r.get("channel_id") or 0)
+        owner = ctx.guild.get_member(r.get("owner_id") or 0)
+        lines.append(f"`#{n}` {r.get('subject', 'Support')} - {owner or r.get('owner_id')} - {ch.mention if ch else 'gone'}")
+    await ctx.send(embed=ui.embed("Open tickets", "\n".join(lines)[:4000], "info"))
+
+
+@bot.command(name="ticketadd")
+async def cmd_ticketadd(ctx: commands.Context, member: discord.Member | None = None) -> None:
+    cfg = get_config(ctx.guild.id)
+    if not _ticket_is_staff(ctx.author, cfg):
+        await ctx.send(embed=ui.err("Only staff can add people to tickets."))
+        return
+    found = _find_ticket(ctx.guild.id, ctx.channel.id)
+    if not found or member is None:
+        await ctx.send(embed=ui.err("Use this inside a ticket thread and mention a member."))
+        return
+    try:
+        await ctx.channel.add_user(member)
+        await ctx.send(embed=ui.ok(f"Added {member.mention} to this ticket.", "Ticket"))
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        await ctx.send(embed=ui.err(f"Couldn't add them: {exc}"))
 
 
 @bot.command(name="raidconfig")
