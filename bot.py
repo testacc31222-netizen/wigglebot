@@ -330,6 +330,7 @@ DEFAULT_GUILD_CONFIG = {
     "staffdir_intro": None,
     "staffdir_banner_url": None,
     "staffdir_sections": [],      # [{role_id, description, member_ids}]
+    "staffdir_auto": True,        # auto-refresh when roles/joins/leaves change
     "welcome_channel_id": None,
     "goodbye_channel_id": None,
     # --- leveling (additive; old installs merge these automatically)
@@ -892,6 +893,7 @@ async def on_ready() -> None:
     asyncio.create_task(_creator_sync())
     bot.add_view(VerifyView())  # keep the ✅ button alive across restarts
     bot.add_view(TicketPanelView())  # keep the ticket button alive across restarts
+    bot.add_view(StaffDirectoryView())  # keep the 🔄 directory button alive across restarts
     rr_register_saved()  # re-arm role menus (defined below, resolved at runtime)
     if not qotd_loop.is_running():
         qotd_loop.start()
@@ -952,6 +954,7 @@ async def on_member_join(member: discord.Member) -> None:
         return
     track(member.guild.id, "join")
     guild = member.guild
+    _staffdir_schedule_refresh(guild)  # new member may hold a listed role
     cfg = get_config(guild.id)
     now = datetime.now(timezone.utc)
 
@@ -4682,6 +4685,7 @@ async def _staffdir_edit_posted(guild: discord.Guild) -> bool:
     try:
         msg = await channel.fetch_message(mid)
         await msg.edit(embed=build_staff_directory(guild, cfg),
+                       view=StaffDirectoryView(),
                        allowed_mentions=STAFFDIR_MENTIONS)
         return True
     except (discord.NotFound, discord.Forbidden, discord.HTTPException):
@@ -4696,15 +4700,80 @@ async def _staffdir_publish(guild: discord.Guild,
     if mid:
         try:
             old = await channel.fetch_message(mid)
-            await old.edit(embed=em, allowed_mentions=STAFFDIR_MENTIONS)
+            await old.edit(embed=em, view=StaffDirectoryView(),
+                           allowed_mentions=STAFFDIR_MENTIONS)
             update_config(guild.id, staffdir_channel_id=channel.id)
             return old
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             pass
-    msg = await channel.send(embed=em, allowed_mentions=STAFFDIR_MENTIONS)
+    msg = await channel.send(embed=em, view=StaffDirectoryView(),
+                             allowed_mentions=STAFFDIR_MENTIONS)
     update_config(guild.id, staffdir_channel_id=channel.id,
                   staffdir_message_id=msg.id)
     return msg
+
+
+_staffdir_refresh_tasks: dict[int, asyncio.Task] = {}
+
+
+class StaffDirectoryView(discord.ui.View):
+    """Persistent Refresh button attached to the posted directory."""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Refresh", emoji="🔄",
+                       style=discord.ButtonStyle.secondary,
+                       custom_id="staffdir:refresh")
+    async def refresh(self, interaction: discord.Interaction,
+                      button: discord.ui.Button) -> None:
+        member = interaction.user
+        if (not isinstance(member, discord.Member)
+                or not (member.guild_permissions.administrator
+                        or member.guild_permissions.manage_guild)):
+            await interaction.response.send_message(
+                "Only admins can refresh the directory.", ephemeral=True)
+            return
+        if interaction.guild is None:
+            return
+        await interaction.response.defer()
+        if await _staffdir_edit_posted(interaction.guild):
+            await interaction.followup.send("Directory refreshed.", ephemeral=True)
+        else:
+            await interaction.followup.send(
+                f"Couldn't find the posted directory — run "
+                f"`{PREFIX}directory post #channel` again.", ephemeral=True)
+
+
+def _staffdir_schedule_refresh(guild: discord.Guild, delay: float = 10.0) -> None:
+    """Coalesce role changes / joins / leaves into one directory edit."""
+    if guild is None:
+        return
+    cfg = get_config(guild.id)
+    if not cfg.get("staffdir_auto", True):
+        return
+    if not cfg.get("staffdir_channel_id") or not cfg.get("staffdir_message_id"):
+        return
+    old = _staffdir_refresh_tasks.get(guild.id)
+    if old is not None and not old.done():
+        old.cancel()
+
+    async def _later() -> None:
+        try:
+            await asyncio.sleep(delay)
+            await _staffdir_edit_posted(guild)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"[staffdir] auto-refresh failed: {type(exc).__name__}: {exc}")
+        finally:
+            if _staffdir_refresh_tasks.get(guild.id) is asyncio.current_task():
+                _staffdir_refresh_tasks.pop(guild.id, None)
+
+    try:
+        _staffdir_refresh_tasks[guild.id] = asyncio.create_task(_later())
+    except RuntimeError:
+        pass
 
 
 @bot.command(name="directory", aliases=["staffdir", "dir"])
@@ -4713,7 +4782,9 @@ async def cmd_directory(ctx: commands.Context, action: str = "", target: str = "
                         *, rest: str = "") -> None:
     """Build a customizable staff/team directory.
 
-    .directory post [#channel]       post or refresh the directory
+    .directory post [#channel]       post the directory (or refresh it)
+    .directory refresh               update the posted directory right now
+    .directory auto on|off           auto-refresh when roles change
     .directory add @Role <desc>      add a section (members auto-list from the role)
     .directory members @Role @a @b   hand-pick the members shown
     .directory members @Role auto    go back to the role's members
@@ -4741,7 +4812,30 @@ async def cmd_directory(ctx: commands.Context, action: str = "", target: str = "
                        allowed_mentions=STAFFDIR_MENTIONS)
         return
 
-    if action in ("post", "publish", "update", "refresh"):
+    if action == "refresh":
+        channel = None
+        cid = cfg.get("staffdir_channel_id")
+        if cid:
+            channel = ctx.guild.get_channel(cid)
+        if channel is None and target:
+            try:
+                channel = ctx.guild.get_channel(int(target.strip("<#>")))
+            except ValueError:
+                channel = None
+        if not isinstance(channel, discord.TextChannel):
+            await ctx.send(embed=ui.err(
+                f"No posted directory yet — use `{PREFIX}directory post #channel` first."))
+            return
+        try:
+            await _staffdir_publish(ctx.guild, channel)
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            await ctx.send(embed=ui.err(f"Couldn't refresh it: {exc}"))
+            return
+        await ctx.send(embed=ui.ok("Directory refreshed with everyone's current roles.",
+                                   "Staff directory"))
+        return
+
+    if action in ("post", "publish", "update"):
         channel = ctx.channel
         if target:
             try:
@@ -4791,6 +4885,27 @@ async def cmd_directory(ctx: commands.Context, action: str = "", target: str = "
         update_config(ctx.guild.id, staffdir_banner_url=url)
         await _staffdir_edit_posted(ctx.guild)
         await ctx.send(embed=ui.ok("Banner image set.", "Staff directory"))
+        return
+
+    if action == "auto":
+        state = (target.lower().strip() or rest.lower().strip())
+        if state in ("on", "yes", "true", "1"):
+            update_config(ctx.guild.id, staffdir_auto=True)
+            await ctx.send(embed=ui.ok(
+                "Auto-refresh is **on** — role changes, joins and leaves update the "
+                "directory on their own (about 10s later).",
+                "Staff directory"))
+        elif state in ("off", "no", "false", "0"):
+            update_config(ctx.guild.id, staffdir_auto=False)
+            await ctx.send(embed=ui.ok(
+                f"Auto-refresh is **off** — use `{PREFIX}directory refresh` when you want it updated.",
+                "Staff directory"))
+        else:
+            cur = get_config(ctx.guild.id).get("staffdir_auto", True)
+            await ctx.send(embed=ui.info(
+                f"Auto-refresh is currently **{'on' if cur else 'off'}**.\n"
+                f"Use `{PREFIX}directory auto on|off`.",
+                "Staff directory"))
         return
 
     if action == "add":
@@ -4924,7 +5039,9 @@ async def cmd_directory(ctx: commands.Context, action: str = "", target: str = "
 
     await ctx.send(embed=ui.info(
         "\n".join([
-            f"`{PREFIX}directory post [#channel]` — post / refresh",
+            f"`{PREFIX}directory post [#channel]` — post the directory",
+            f"`{PREFIX}directory refresh` — update it now (or use the 🔄 button)",
+            f"`{PREFIX}directory auto on|off` — auto-refresh on role changes",
             f"`{PREFIX}directory add @Role <desc>` — add a section",
             f"`{PREFIX}directory members @Role @a @b` — hand-pick members",
             f"`{PREFIX}directory members @Role auto` — back to the role's members",
@@ -6646,6 +6763,7 @@ async def cmd_slowmode(ctx: commands.Context, seconds: int = -1) -> None:
 @bot.event
 async def on_member_remove(member: discord.Member) -> None:
     track(member.guild.id, "leave")
+    _staffdir_schedule_refresh(member.guild)
     await send_log(member.guild, f"👋 {member} (`{member.id}`) left.")
     cfg = get_config(member.guild.id)
     gchan = member.guild.get_channel(cfg.get("goodbye_channel_id") or 0)
@@ -6661,6 +6779,15 @@ async def on_member_remove(member: discord.Member) -> None:
             await gchan.send(embed=em)
         except (discord.Forbidden, discord.HTTPException):
             pass
+
+
+@bot.event
+async def on_member_update(before: discord.Member, after: discord.Member) -> None:
+    """Keep the staff directory in sync when someone's roles change."""
+    if not bot_enabled:
+        return
+    if before.roles != after.roles:
+        _staffdir_schedule_refresh(after.guild)
 
 
 @bot.event
