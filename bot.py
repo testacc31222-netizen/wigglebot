@@ -596,6 +596,74 @@ def identify_initiator(
     return recent_members[0], "first joiner in the mass-join burst"
 
 
+# ---------- invite credit (persistent, used by giveaway requirements) ----------
+
+INVITE_CREDIT_FILE = DATA_DIR / "invite_credits.json"
+
+
+def _load_invite_credit() -> dict[int, dict[int, dict]]:
+    try:
+        raw = json.loads(INVITE_CREDIT_FILE.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+    out: dict[int, dict[int, dict]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for gid, members in raw.items():
+        if not isinstance(members, dict):
+            continue
+        gmap: dict[int, dict] = {}
+        for mid, rec in members.items():
+            try:
+                gmap[int(mid)] = {
+                    "inviter": int(rec.get("inviter") or 0),
+                    "code": str(rec.get("code") or ""),
+                    "at": float(rec.get("at") or 0),
+                }
+            except (TypeError, ValueError, AttributeError):
+                continue
+        out[int(gid)] = gmap
+    return out
+
+
+invite_credit: dict[int, dict[int, dict]] = _load_invite_credit()
+
+
+def _save_invite_credit() -> None:
+    try:
+        payload = {str(gid): {str(mid): rec for mid, rec in members.items()}
+                   for gid, members in invite_credit.items()}
+        INVITE_CREDIT_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def credit_invite(guild_id: int, invitee_id: int, inviter_id: int, code: str) -> None:
+    """Remember who invited a member (survives restarts)."""
+    if not inviter_id or inviter_id == invitee_id:
+        return
+    invite_credit.setdefault(guild_id, {})[invitee_id] = {
+        "inviter": int(inviter_id), "code": code, "at": time.time(),
+    }
+    _save_invite_credit()
+
+
+def invited_members(guild: discord.Guild, user_id: int) -> list[discord.Member]:
+    """Members still in the server who joined with this user's invites."""
+    out: list[discord.Member] = []
+    for invitee_id, rec in invite_credit.get(guild.id, {}).items():
+        if rec.get("inviter") != user_id:
+            continue
+        member = guild.get_member(invitee_id)
+        if member is not None and not member.bot:
+            out.append(member)
+    return out
+
+
+def invite_count(guild: discord.Guild, user_id: int) -> int:
+    return len(invited_members(guild, user_id))
+
+
 async def ban_user_id(guild: discord.Guild, user_id: int, reason: str) -> str:
     """Ban by ID even if the user already left. Returns outcome string."""
     try:
@@ -964,6 +1032,9 @@ async def on_member_join(member: discord.Member) -> None:
         used_code = find_used_invite(guild, fresh)
         if used_code:
             join_invite[guild.id][member.id] = used_code
+            inviter_id = invite_inviter.get(used_code)
+            if inviter_id:
+                credit_invite(guild.id, member.id, inviter_id, used_code)
         await cache_guild_invites(guild)
     except (discord.Forbidden, discord.HTTPException):
         pass
@@ -4089,6 +4160,11 @@ def gw_embed(g: dict, ended: bool = False) -> discord.Embed:
                      else "*No entries — nobody wins this time.*",
                      inline=False)
         em.add_field(name="👥 Entries", value=f"**{entries}**", inline=True)
+        req = int(g.get("req_invites") or 0)
+        if req:
+            em.add_field(name="📨 Requirement",
+                         value=f"Invite at least **{req}** member{'s' if req != 1 else ''}",
+                         inline=False)
         return em
     host = f"<@{g['host']}>" if str(g.get("host", "")).isdigit() and int(g["host"]) else "the dashboard"
     em = ui.embed("🎁  Giveaway", kind="gold", footer=f"{ui.FOOTER} • click 🎉 to enter")
@@ -4097,6 +4173,11 @@ def gw_embed(g: dict, ended: bool = False) -> discord.Embed:
     em.add_field(name="👥 Entries", value=f"**{entries}**", inline=True)
     em.add_field(name="⏰ Ends", value=f"<t:{ends}:R>", inline=True)
     em.add_field(name="👤 Hosted by", value=host, inline=True)
+    req = int(g.get("req_invites") or 0)
+    if req:
+        em.add_field(name="📨 Requirement",
+                     value=f"Invite at least **{req}** member{'s' if req != 1 else ''}",
+                     inline=False)
     return em
 
 
@@ -4125,6 +4206,21 @@ class GiveawayView(discord.ui.View):
             return
         uid = str(interaction.user.id)
         entrants = g.setdefault("entrants", [])
+        req = int(g.get("req_invites") or 0)
+        if req and uid not in entrants:
+            have = invite_count(guild, interaction.user.id)
+            if have < req:
+                try:
+                    await interaction.response.send_message(
+                        embed=ui.warn(
+                            f"You need to invite at least **{req}** "
+                            f"member{'s' if req != 1 else ''} to enter this giveaway.\n"
+                            f"You've invited **{have}** so far.",
+                            "🎁 Giveaway requirement"),
+                        ephemeral=True)
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+                return
         if uid in entrants:
             entrants.remove(uid)
             msg, kind = "You left the giveaway.", "info"
@@ -4155,12 +4251,14 @@ def _gw_find(guild_id: int, gid: str | None = None, active_only: bool = False) -
 
 
 async def create_giveaway(guild: discord.Guild, channel, prize: str,
-                          dur_s: int, winners_n: int, host_id: int) -> str:
+                          dur_s: int, winners_n: int, host_id: int,
+                          req_invites: int = 0) -> str:
     gid = uuid.uuid4().hex[:8]
     now = time.time()
     g = {"id": gid, "guild": str(guild.id), "channel": channel.id, "message": 0,
          "prize": prize[:200], "duration_s": dur_s, "ends_at": now + dur_s,
          "winners_n": max(1, min(10, winners_n)), "host": str(host_id),
+         "req_invites": max(0, min(100, int(req_invites or 0))),
          "entrants": [], "status": "active", "winners": [], "created": now, "rerolls": 0}
     msg = await channel.send(embed=gw_embed(g), view=GiveawayView())
     g["message"] = msg.id
@@ -4178,11 +4276,16 @@ async def end_giveaway(gid: str, by: str = "auto") -> str:
     g["status"] = "ended"
     g["ended_at"] = time.time()
     g["ended_by"] = str(by)
+    guild = bot.get_guild(int(g["guild"]))
     entrants = list(g.get("entrants", []))
+    req = int(g.get("req_invites") or 0)
+    if req and guild is not None:
+        entrants = [uid for uid in entrants
+                    if guild.get_member(int(uid)) is not None
+                    and invite_count(guild, int(uid)) >= req]
     n = min(int(g["winners_n"]), len(entrants))
     g["winners"] = random.sample(entrants, n) if n else []
     _save_gw(giveaway_data)
-    guild = bot.get_guild(int(g["guild"]))
     if guild is None:
         return "✅ Ended (server gone)."
     channel = guild.get_channel(g["channel"])
@@ -4211,16 +4314,21 @@ async def reroll_giveaway(gid: str) -> str:
         return "❌ Giveaway not found."
     if g.get("status") != "ended":
         return "⚠️ Only ended giveaways can be rerolled. End it first."
+    guild = bot.get_guild(int(g["guild"]))
     entrants = list(g.get("entrants", []))
+    req = int(g.get("req_invites") or 0)
+    if req and guild is not None:
+        entrants = [uid for uid in entrants
+                    if guild.get_member(int(uid)) is not None
+                    and invite_count(guild, int(uid)) >= req]
     if not entrants:
-        return "😢 No entries to reroll from."
+        return "😢 No eligible entries to reroll from."
     prev = set(g.get("winners", []))
     pool = [u for u in entrants if u not in prev] or entrants
     n = min(int(g["winners_n"]), len(pool))
     g["winners"] = random.sample(pool, n)
     g["rerolls"] = int(g.get("rerolls", 0)) + 1
     _save_gw(giveaway_data)
-    guild = bot.get_guild(int(g["guild"]))
     mention = ", ".join(f"<@{w}>" for w in g["winners"])
     if guild:
         channel = guild.get_channel(g["channel"])
@@ -6023,24 +6131,26 @@ async def cmd_verifysetup(ctx: commands.Context, *args: str) -> None:
 
 @bot.group(name="giveaway", invoke_without_command=True)
 async def cmd_giveaway(ctx: commands.Context) -> None:
-    """Giveaways. Usage: .giveaway create|end|reroll|list|info"""
+    """Giveaways. Usage: .giveaway create|end|reroll|req|list|info"""
     await ctx.send(embed=ui.embed(
         "🎁 Giveaways",
-        (f"`{PREFIX}giveaway create <prize> | <duration> | <winners> [#channel]`\n"
-         f"e.g. `{PREFIX}giveaway create Nitro | 24h | 1`\n"
-         f"`{PREFIX}giveaway end [id]` · `{PREFIX}giveaway reroll [id]` · "
-         f"`{PREFIX}giveaway list` · `{PREFIX}giveaway info <id>`"),
+        (f"`{PREFIX}giveaway create <prize> | <duration> | <winners> [| invites=2] [#channel]`\n"
+         f"e.g. `{PREFIX}giveaway create Nitro | 24h | 1 | invites=2`\n"
+         f"`{PREFIX}giveaway req [id] <n>` · `{PREFIX}giveaway end [id]` · "
+         f"`{PREFIX}giveaway reroll [id]` · `{PREFIX}giveaway list` · "
+         f"`{PREFIX}giveaway info <id>`"),
         "gold", footer=f"{ui.FOOTER} • giveaways"))
 
 
 @cmd_giveaway.command(name="create")
 @owner_or_admin()
 async def cmd_giveaway_create(ctx: commands.Context, *, args: str = "") -> None:
-    """Start a giveaway. Usage: .giveaway create Nitro | 24h | 1 [#channel]"""
+    """Start a giveaway. Usage: .giveaway create Nitro | 24h | 1 [| invites=2] [#channel]"""
     import re as _re
     parts = [p.strip() for p in args.split("|")]
-    usage = (f"`{PREFIX}giveaway create <prize> | <duration> | <winners> [#channel]`\n"
-             f"Duration like `30m`, `2h`, `7d` (1m–30d). Winners 1–10.")
+    usage = (f"`{PREFIX}giveaway create <prize> | <duration> | <winners> [| invites=2] [#channel]`\n"
+             f"Duration like `30m`, `2h`, `7d` (1m–30d). Winners 1–10.\n"
+             f"`invites=2` makes people invite that many members before they can enter.")
     if len(parts) < 3:
         await ctx.send(embed=ui.info(usage, "Giveaway usage"))
         return
@@ -6053,31 +6163,78 @@ async def cmd_giveaway_create(ctx: commands.Context, *, args: str = "") -> None:
     if not parts[0] or dur_s is None or not winners_n:
         await ctx.send(embed=ui.info(usage, "Giveaway usage"))
         return
+    req_m = _re.search(r"(?:invites?|req(?:uirement)?)\s*[:=]\s*(\d+)", args,
+                       _re.IGNORECASE)
+    req_invites = max(0, min(100, int(req_m.group(1)))) if req_m else 0
+    extras: list[str] = []
+    for p in parts[3:]:
+        cleaned = _re.sub(r"(?:invites?|req(?:uirement)?)\s*[:=]\s*\d+", "",
+                          p, flags=_re.IGNORECASE).strip()
+        if cleaned:
+            extras.append(cleaned)
     target = ctx.channel
-    afterwards = " ".join(parts[3:]) + " " + parts[2]
-    chm = _re.search(r"<#(\d+)>", afterwards)
+    chm = _re.search(r"<#(\d+)>", args)
     if chm:
         ch = ctx.guild.get_channel(int(chm.group(1)))
         if ch is not None:
             target = ch
     else:
-        raw = parts[3] if len(parts) >= 4 and parts[3] else ""
-        if raw:
-            try:
-                ch = ctx.guild.get_channel(int(raw.strip("<#>")))
+        for raw in extras:
+            if raw.isdigit():
+                ch = ctx.guild.get_channel(int(raw))
                 if ch is not None:
                     target = ch
-            except ValueError:
-                pass
-            if target is ctx.channel:
-                name = raw.lstrip("#").strip().lower()
-                hit = next((c for c in ctx.guild.text_channels
-                            if c.name.lower() == name), None)
-                if hit is not None:
-                    target = hit
-    gid = await create_giveaway(ctx.guild, target, parts[0], dur_s, winners_n, ctx.author.id)
-    await ctx.send(embed=ui.ok(f"Giveaway started in {target.mention} — id `{gid}`.",
+                    break
+                continue
+            name = raw.lstrip("#").strip().lower()
+            hit = next((c for c in ctx.guild.text_channels
+                        if c.name.lower() == name), None)
+            if hit is not None:
+                target = hit
+                break
+    gid = await create_giveaway(ctx.guild, target, parts[0], dur_s, winners_n,
+                                ctx.author.id, req_invites=req_invites)
+    note = (f" · requires **{req_invites}** invite{'s' if req_invites != 1 else ''}"
+            if req_invites else "")
+    await ctx.send(embed=ui.ok(f"Giveaway started in {target.mention} — id `{gid}`{note}.",
                                "🎁 Giveaway live"))
+
+
+@cmd_giveaway.command(name="requirement", aliases=["req"])
+@owner_or_admin()
+async def cmd_giveaway_requirement(ctx: commands.Context, gid: str = "",
+                                   invites: str = "") -> None:
+    """Set/clear the invite requirement. Usage: .giveaway req [id] <n>"""
+    if not invites and gid.isdigit():
+        invites, gid = gid, ""
+    g = _gw_find(ctx.guild.id, gid or None, active_only=True)
+    if g is None:
+        await ctx.send(embed=ui.warn(
+            f"No active giveaway found — try `{PREFIX}giveaway list`.", "Giveaways"))
+        return
+    try:
+        n = max(0, min(100, int(invites)))
+    except ValueError:
+        await ctx.send(embed=ui.info(
+            f"`{PREFIX}giveaway req <n>` (latest active)\n"
+            f"`{PREFIX}giveaway req <id> <n>` (specific giveaway)\n"
+            f"`0` removes the requirement.", "Giveaway requirement"))
+        return
+    g["req_invites"] = n
+    _save_gw(giveaway_data)
+    channel = ctx.guild.get_channel(g.get("channel"))
+    if channel:
+        try:
+            msg = await channel.fetch_message(g["message"])
+            await msg.edit(embed=gw_embed(g))
+        except (discord.Forbidden, discord.HTTPException, discord.NotFound):
+            pass
+    if n:
+        await ctx.send(embed=ui.ok(
+            f"Entrants now need at least **{n}** invite{'s' if n != 1 else ''}.",
+            "Giveaway requirement"))
+    else:
+        await ctx.send(embed=ui.ok("Invite requirement removed.", "Giveaway requirement"))
 
 
 @cmd_giveaway.command(name="end")
@@ -6157,6 +6314,11 @@ async def cmd_giveaway_info(ctx: commands.Context, gid: str = "") -> None:
     em.add_field(name="⏰ Ends", value=f"<t:{int(g['ends_at'])}:R>", inline=True)
     em.add_field(name="📢 Channel", value=f"<#{g['channel']}>", inline=True)
     em.add_field(name="👤 Host", value=host.mention if host else "the dashboard", inline=True)
+    req = int(g.get("req_invites") or 0)
+    if req:
+        em.add_field(name="📨 Requirement",
+                     value=f"Invite at least **{req}** member{'s' if req != 1 else ''}",
+                     inline=False)
     if g.get("winners"):
         em.add_field(name="🥇 Winner(s)",
                      value=", ".join(f"<@{u}>" for u in g.get("winners", [])), inline=False)
@@ -6241,7 +6403,7 @@ async def cmd_help2(ctx: commands.Context) -> None:
                         "`.rolemenu` · `.setwelcome` · `.setgoodbye` · `.linkchannel`\n"
                         "`.setlog` · `.setchat` · `.setabuserole` · `.setabusechannel`\n"
                         "`.directory` (staff directory) · `.verifysetup` · `.verifyoff` · `.verifyfix` · `.diag`\n"
-                        "`.giveaway create|end|reroll` · `.xpconfig`"),
+                        "`.giveaway create|end|reroll|req` · `.xpconfig`"),
                  inline=False)
     em.add_field(name="👑 Owner only",
                  value="`.status` · `.setbio` · `.shutdown` · `.disable` · `.enable` · `.giverole`",
