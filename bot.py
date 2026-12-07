@@ -4707,9 +4707,8 @@ async def cmd_config(ctx: commands.Context, key: str = "", *, value: str = "") -
 # ---------- staff directory ----------
 
 STAFFDIR_MENTIONS = discord.AllowedMentions(users=False, roles=False, everyone=False)
-STAFFDIR_MAX_MEMBERS = 20        # per section before "… +N more"
-STAFFDIR_EMBED_BUDGET = 5200     # characters per embed card (Discord hard cap is 6000)
-STAFFDIR_MAX_PAGE_FIELDS = 10    # sections per embed card
+STAFFDIR_DESCRIPTION_BUDGET = 3800  # chars per card (Discord hard cap is 4096)
+STAFFDIR_MAX_EMBEDS = 10            # Discord allows 10 embeds per message
 
 
 def _staffdir_sections(cfg: dict) -> list[dict]:
@@ -4742,11 +4741,16 @@ def _section_index(guild: discord.Guild, sections: list[dict], raw: str) -> int 
     return None
 
 
-def _staffdir_section_block(guild: discord.Guild, sec: dict) -> str:
-    """One section formatted as a readable mobile-friendly card field."""
+def _staffdir_section_block(guild: discord.Guild, sec: dict,
+                            limit: int = 2400) -> str:
+    """One section rendered like a rich-text staff card.
+
+    Large ``##`` role headings and compact mention rows look the same on a
+    phone and on desktop, and avoid the tall one-name-per-line list.
+    """
     role = guild.get_role(sec.get("role_id") or 0)
-    heading = role.mention if role else f"**{sec.get('title') or 'Team'}**"
-    desc = (sec.get("description") or "").strip()[:700]
+    heading = f"## {role.mention}" if role else f"## {sec.get('title') or 'Team'}"
+    desc = (sec.get("description") or "").strip()[:500]
     member_ids = sec.get("member_ids") or []
     if member_ids:
         members = [guild.get_member(i) for i in member_ids]
@@ -4759,72 +4763,80 @@ def _staffdir_section_block(guild: discord.Guild, sec: dict) -> str:
 
     lines = [heading]
     if desc:
-        lines.append(f"_{desc}_")
+        lines.append(desc)
+    base_len = len("\n".join(lines))
+    remaining = limit - base_len - 2
 
-    if members:
-        remaining = 1024 - len("\n".join(lines)) - 2
-        shown: list[str] = []
-        for m in members[:STAFFDIR_MAX_MEMBERS]:
-            entry = f"• {m.mention}"
-            if len(entry) + 1 > remaining:
+    if members and remaining > 40:
+        chosen: list[str] = []
+        used = 0
+        for m in members:
+            piece = m.mention if not chosen else " • " + m.mention
+            if used + len(piece) > remaining - 18:
                 break
-            shown.append(entry)
-            remaining -= len(entry) + 1
-        if shown:
-            extra = len(members) - len(shown)
+            chosen.append(m.mention)
+            used += len(piece)
+        if chosen:
+            row = " • ".join(chosen)
+            extra = len(members) - len(chosen)
             if extra > 0:
-                more = f"… +{extra} more"
-                if len(more) + 1 <= remaining:
-                    shown.append(more)
+                suffix = f" • … +{extra} more"
+                if len(row) + len(suffix) <= remaining:
+                    row += suffix
             lines.append("")
-            lines.extend(shown)
-    return "\n".join(lines)[:1024]
+            lines.append(row)
+    return "\n".join(lines)[:limit]
 
 
 def build_staff_directory(guild: discord.Guild, cfg: dict) -> list[discord.Embed]:
-    """Render the directory as one or more clean embed cards.
-
-    Each section is its own card field with one member per line, which stays
-    readable on a narrow phone screen and avoids the "wall of mentions" the
-    old single-field layout produced on desktop.
-    """
+    """Render the directory as compact rich-text cards."""
     title = (cfg.get("staffdir_title") or f"{guild.name} | Staff Directory")[:256]
-    intro = (cfg.get("staffdir_intro") or "").strip()[:3500]
+    intro = (cfg.get("staffdir_intro") or "").strip()[:3000]
     sections = _staffdir_sections(cfg)[:25]
     footer = f"{ui.FOOTER} • staff directory"
 
-    first = ui.embed(title, intro, "brand", footer=footer, timestamp=False)
-    if guild.icon:
-        first.set_thumbnail(url=guild.icon.url)
-    pages: list[discord.Embed] = [first]
-    used = len(title) + len(intro) + 80
-    fields_on_page = 0
+    def make_page(desc: str, first: bool) -> discord.Embed:
+        if first:
+            em = ui.embed(title, desc, "brand", footer=footer, timestamp=False)
+            if guild.icon:
+                em.set_thumbnail(url=guild.icon.url)
+        else:
+            em = ui.embed("", "", "brand", footer=footer, timestamp=False)
+            em.set_author(name=f"{guild.name} • Staff Directory",
+                          icon_url=guild.icon.url if guild.icon else None)
+            em.description = desc
+        return em
 
     if not sections:
-        first.description = (intro + "\n\n" if intro else "") + (
+        desc = (intro + "\n\n" if intro else "") + (
             "No sections yet.\n"
             f"Add one with `{PREFIX}directory add @Role <description>`.")
+        page = make_page(desc, True)
         if cfg.get("staffdir_banner_url"):
-            first.set_image(url=cfg["staffdir_banner_url"])
-        return pages
+            page.set_image(url=cfg["staffdir_banner_url"])
+        return [page]
 
-    for sec in sections:
-        body = _staffdir_section_block(guild, sec)
-        cost = len(body) + 12
-        if fields_on_page >= STAFFDIR_MAX_PAGE_FIELDS or (
-                fields_on_page > 0 and used + cost > STAFFDIR_EMBED_BUDGET):
-            nxt = ui.embed("", "", "brand", footer=footer, timestamp=False)
-            nxt.set_author(name=f"{guild.name} • Staff Directory",
-                           icon_url=guild.icon.url if guild.icon else None)
-            pages.append(nxt)
-            used = len(guild.name) + 30
-            fields_on_page = 0
-        pages[-1].add_field(name="\u200b", value=body, inline=False)
-        used += cost
-        fields_on_page += 1
+    # Keep the whole directory within Discord's 10-embed message limit even
+    # when every section has 25 roles and long descriptions.
+    section_limit = min(3400, max(800, 30000 // len(sections)))
+    blocks = [_staffdir_section_block(guild, sec, section_limit)
+              for sec in sections]
 
+    pages_desc: list[str] = []
+    current = intro
+    for block in blocks:
+        candidate = f"{current}\n\n{block}" if current else block
+        if current and len(candidate) > STAFFDIR_DESCRIPTION_BUDGET:
+            pages_desc.append(current)
+            current = block
+        else:
+            current = candidate
+    pages_desc.append(current)
+
+    pages = [make_page(desc, first=(i == 0))
+             for i, desc in enumerate(pages_desc[:STAFFDIR_MAX_EMBEDS])]
     if cfg.get("staffdir_banner_url"):
-        first.set_image(url=cfg["staffdir_banner_url"])
+        pages[0].set_image(url=cfg["staffdir_banner_url"])
     if len(pages) > 1:
         for i, page in enumerate(pages, start=1):
             page.set_footer(text=f"{footer} • {i} of {len(pages)}")

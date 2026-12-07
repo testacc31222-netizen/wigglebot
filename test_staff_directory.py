@@ -53,33 +53,40 @@ class StaffDirectoryLayoutTests(unittest.TestCase):
         self.assertEqual(len(pages), 1)
         self.assertIn("No sections yet", pages[0].description)
 
-    def test_section_lists_one_member_per_line(self) -> None:
+    def test_section_uses_heading_and_inline_members(self) -> None:
         guild, role = self._guild(2)
-        cfg = self._cfg(sections=[{"role_id": role.id, "description": "The team",
-                                   "member_ids": []}])
+        cfg = self._cfg([{"role_id": role.id, "description": "The team",
+                          "member_ids": []}])
         pages = bot.build_staff_directory(guild, cfg)
-        value = pages[0].fields[0].value
-        self.assertIn("<@&10>", value)
-        self.assertIn("The team", value)
-        self.assertIn("• <@100>\n• <@101>", value)
+        desc = pages[0].description
+        self.assertIn("## <@&10>", desc)
+        self.assertIn("The team", desc)
+        self.assertIn("<@100> • <@101>", desc)
+        self.assertEqual(pages[0].fields, [])
 
     def test_member_overflow_is_summarised(self) -> None:
-        guild, role = self._guild(bot.STAFFDIR_MAX_MEMBERS + 5)
-        cfg = self._cfg(sections=[{"role_id": role.id, "description": "",
-                                   "member_ids": []}])
-        value = bot.build_staff_directory(guild, cfg)[0].fields[0].value
-        self.assertIn("… +5 more", value)
-        self.assertEqual(value.count("• <@"), bot.STAFFDIR_MAX_MEMBERS)
+        guild, role = self._guild(25)
+        sec = {"role_id": role.id, "description": "", "member_ids": []}
+        value = bot._staffdir_section_block(guild, sec, limit=150)
+        self.assertIn("… +", value)
+        self.assertIn("more", value)
+        self.assertNotIn("<@124>", value)
 
-    def test_many_sections_are_split_across_cards(self) -> None:
-        guild, _ = self._guild(1)
-        sections = [{"role_id": 10 + i, "description": f"Team {i}", "member_ids": []}
-                    for i in range(12)]
-        cfg = self._cfg(sections=sections)
-        pages = bot.build_staff_directory(guild, cfg)
+    def test_long_directory_splits_into_readable_cards(self) -> None:
+        guild, role = self._guild(3)
+        sections = [{"role_id": role.id, "description": "x" * 400,
+                     "member_ids": []} for _ in range(12)]
+        pages = bot.build_staff_directory(guild, self._cfg(sections))
         self.assertGreater(len(pages), 1)
-        self.assertTrue(all(len(p.fields) <= bot.STAFFDIR_MAX_PAGE_FIELDS for p in pages))
+        self.assertTrue(all(len(p.description) <= 4096 for p in pages))
         self.assertTrue(any(" of " in (p.footer.text or "") for p in pages))
+
+    def test_never_exceeds_embed_limit(self) -> None:
+        guild, role = self._guild(3)
+        sections = [{"role_id": role.id, "description": "x" * 500,
+                     "member_ids": []} for _ in range(25)]
+        pages = bot.build_staff_directory(guild, self._cfg(sections))
+        self.assertLessEqual(len(pages), bot.STAFFDIR_MAX_EMBEDS)
 
     def test_auto_refresh_is_off_by_default(self) -> None:
         self.assertFalse(bot.DEFAULT_GUILD_CONFIG["staffdir_auto"])
