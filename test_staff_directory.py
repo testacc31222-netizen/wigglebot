@@ -61,8 +61,7 @@ class StaffDirectoryLayoutTests(unittest.TestCase):
         desc = pages[0].description
         self.assertIn("## <@&10>", desc)
         self.assertIn("The team", desc)
-        self.assertIn("@Member 00 • @Member 01", desc)
-        self.assertNotIn("<@100>", desc)
+        self.assertIn("<@100> • <@101>", desc)
         self.assertEqual(pages[0].fields, [])
 
     def test_member_overflow_is_summarised(self) -> None:
@@ -71,7 +70,7 @@ class StaffDirectoryLayoutTests(unittest.TestCase):
         value = bot._staffdir_section_block(guild, sec, limit=150)
         self.assertIn("… +", value)
         self.assertIn("more", value)
-        self.assertNotIn("@Member 24", value)
+        self.assertNotIn("<@124>", value)
 
     def test_long_directory_splits_into_readable_cards(self) -> None:
         guild, role = self._guild(3)
