@@ -330,7 +330,7 @@ DEFAULT_GUILD_CONFIG = {
     "staffdir_intro": None,
     "staffdir_banner_url": None,
     "staffdir_sections": [],      # [{role_id, description, member_ids}]
-    "staffdir_auto": True,        # auto-refresh when roles/joins/leaves change
+    "staffdir_auto": False,       # opt-in: auto-refresh when roles/joins/leaves change
     "welcome_channel_id": None,
     "goodbye_channel_id": None,
     # --- leveling (additive; old installs merge these automatically)
@@ -4707,6 +4707,9 @@ async def cmd_config(ctx: commands.Context, key: str = "", *, value: str = "") -
 # ---------- staff directory ----------
 
 STAFFDIR_MENTIONS = discord.AllowedMentions(users=False, roles=False, everyone=False)
+STAFFDIR_MAX_MEMBERS = 20        # per section before "… +N more"
+STAFFDIR_EMBED_BUDGET = 5200     # characters per embed card (Discord hard cap is 6000)
+STAFFDIR_MAX_PAGE_FIELDS = 10    # sections per embed card
 
 
 def _staffdir_sections(cfg: dict) -> list[dict]:
@@ -4739,47 +4742,93 @@ def _section_index(guild: discord.Guild, sections: list[dict], raw: str) -> int 
     return None
 
 
-def build_staff_directory(guild: discord.Guild, cfg: dict) -> discord.Embed:
-    """Render the configured sections into one embed."""
-    title = cfg.get("staffdir_title") or f"{guild.name} | Staff Directory"
-    em = ui.embed(title[:256], cfg.get("staffdir_intro") or "",
-                  "brand", footer=f"{ui.FOOTER} • staff directory")
-    sections = _staffdir_sections(cfg)
+def _staffdir_section_block(guild: discord.Guild, sec: dict) -> str:
+    """One section formatted as a readable mobile-friendly card field."""
+    role = guild.get_role(sec.get("role_id") or 0)
+    heading = role.mention if role else f"**{sec.get('title') or 'Team'}**"
+    desc = (sec.get("description") or "").strip()[:700]
+    member_ids = sec.get("member_ids") or []
+    if member_ids:
+        members = [guild.get_member(i) for i in member_ids]
+        members = [m for m in members if m is not None]
+    elif role is not None:
+        members = sorted((m for m in role.members if not m.bot),
+                         key=lambda m: m.display_name.lower())
+    else:
+        members = []
+
+    lines = [heading]
+    if desc:
+        lines.append(f"_{desc}_")
+
+    if members:
+        remaining = 1024 - len("\n".join(lines)) - 2
+        shown: list[str] = []
+        for m in members[:STAFFDIR_MAX_MEMBERS]:
+            entry = f"• {m.mention}"
+            if len(entry) + 1 > remaining:
+                break
+            shown.append(entry)
+            remaining -= len(entry) + 1
+        if shown:
+            extra = len(members) - len(shown)
+            if extra > 0:
+                more = f"… +{extra} more"
+                if len(more) + 1 <= remaining:
+                    shown.append(more)
+            lines.append("")
+            lines.extend(shown)
+    return "\n".join(lines)[:1024]
+
+
+def build_staff_directory(guild: discord.Guild, cfg: dict) -> list[discord.Embed]:
+    """Render the directory as one or more clean embed cards.
+
+    Each section is its own card field with one member per line, which stays
+    readable on a narrow phone screen and avoids the "wall of mentions" the
+    old single-field layout produced on desktop.
+    """
+    title = (cfg.get("staffdir_title") or f"{guild.name} | Staff Directory")[:256]
+    intro = (cfg.get("staffdir_intro") or "").strip()[:3500]
+    sections = _staffdir_sections(cfg)[:25]
+    footer = f"{ui.FOOTER} • staff directory"
+
+    first = ui.embed(title, intro, "brand", footer=footer, timestamp=False)
+    if guild.icon:
+        first.set_thumbnail(url=guild.icon.url)
+    pages: list[discord.Embed] = [first]
+    used = len(title) + len(intro) + 80
+    fields_on_page = 0
+
     if not sections:
-        em.description = ("No sections yet.\n"
-                          f"Add one with `{PREFIX}directory add @Role <description>`.")
-        return em
-    for sec in sections[:25]:
-        role = guild.get_role(sec.get("role_id") or 0)
-        heading = role.mention if role else f"**{sec.get('title') or 'Team'}**"
-        desc = (sec.get("description") or "").strip()
-        member_ids = sec.get("member_ids") or []
-        if member_ids:
-            members = [guild.get_member(i) for i in member_ids]
-            members = [m for m in members if m is not None]
-        elif role is not None:
-            members = sorted((m for m in role.members if not m.bot),
-                             key=lambda m: m.display_name.lower())
-        else:
-            members = []
-        body = heading
-        if desc:
-            body += f"\n{desc}"
-        if members:
-            line = " · ".join(m.mention for m in members)
-            if len(line) > 900:
-                kept, total = [], 0
-                for m in members:
-                    if total + len(m.mention) + 3 > 900:
-                        break
-                    kept.append(m.mention)
-                    total += len(m.mention) + 3
-                line = " · ".join(kept) + f" · … +{len(members) - len(kept)} more"
-            body += f"\n\n{line}"
-        em.add_field(name="\u200b", value=body[:1024], inline=False)
+        first.description = (intro + "\n\n" if intro else "") + (
+            "No sections yet.\n"
+            f"Add one with `{PREFIX}directory add @Role <description>`.")
+        if cfg.get("staffdir_banner_url"):
+            first.set_image(url=cfg["staffdir_banner_url"])
+        return pages
+
+    for sec in sections:
+        body = _staffdir_section_block(guild, sec)
+        cost = len(body) + 12
+        if fields_on_page >= STAFFDIR_MAX_PAGE_FIELDS or (
+                fields_on_page > 0 and used + cost > STAFFDIR_EMBED_BUDGET):
+            nxt = ui.embed("", "", "brand", footer=footer, timestamp=False)
+            nxt.set_author(name=f"{guild.name} • Staff Directory",
+                           icon_url=guild.icon.url if guild.icon else None)
+            pages.append(nxt)
+            used = len(guild.name) + 30
+            fields_on_page = 0
+        pages[-1].add_field(name="\u200b", value=body, inline=False)
+        used += cost
+        fields_on_page += 1
+
     if cfg.get("staffdir_banner_url"):
-        em.set_image(url=cfg["staffdir_banner_url"])
-    return em
+        first.set_image(url=cfg["staffdir_banner_url"])
+    if len(pages) > 1:
+        for i, page in enumerate(pages, start=1):
+            page.set_footer(text=f"{footer} • {i} of {len(pages)}")
+    return pages
 
 
 async def _staffdir_edit_posted(guild: discord.Guild) -> bool:
@@ -4792,7 +4841,7 @@ async def _staffdir_edit_posted(guild: discord.Guild) -> bool:
         return False
     try:
         msg = await channel.fetch_message(mid)
-        await msg.edit(embed=build_staff_directory(guild, cfg),
+        await msg.edit(embeds=build_staff_directory(guild, cfg),
                        view=StaffDirectoryView(),
                        allowed_mentions=STAFFDIR_MENTIONS)
         return True
@@ -4803,18 +4852,18 @@ async def _staffdir_edit_posted(guild: discord.Guild) -> bool:
 async def _staffdir_publish(guild: discord.Guild,
                             channel: discord.TextChannel) -> discord.Message:
     cfg = get_config(guild.id)
-    em = build_staff_directory(guild, cfg)
+    embeds = build_staff_directory(guild, cfg)
     mid = cfg.get("staffdir_message_id")
     if mid:
         try:
             old = await channel.fetch_message(mid)
-            await old.edit(embed=em, view=StaffDirectoryView(),
+            await old.edit(embeds=embeds, view=StaffDirectoryView(),
                            allowed_mentions=STAFFDIR_MENTIONS)
             update_config(guild.id, staffdir_channel_id=channel.id)
             return old
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             pass
-    msg = await channel.send(embed=em, view=StaffDirectoryView(),
+    msg = await channel.send(embeds=embeds, view=StaffDirectoryView(),
                              allowed_mentions=STAFFDIR_MENTIONS)
     update_config(guild.id, staffdir_channel_id=channel.id,
                   staffdir_message_id=msg.id)
@@ -4858,7 +4907,7 @@ def _staffdir_schedule_refresh(guild: discord.Guild, delay: float = 10.0) -> Non
     if guild is None:
         return
     cfg = get_config(guild.id)
-    if not cfg.get("staffdir_auto", True):
+    if not cfg.get("staffdir_auto", False):
         return
     if not cfg.get("staffdir_channel_id") or not cfg.get("staffdir_message_id"):
         return
@@ -4890,9 +4939,9 @@ async def cmd_directory(ctx: commands.Context, action: str = "", target: str = "
                         *, rest: str = "") -> None:
     """Build a customizable staff/team directory.
 
-    .directory post [#channel]       post the directory (or refresh it)
-    .directory refresh               update the posted directory right now
-    .directory auto on|off           auto-refresh when roles change
+    .directory post [#channel]       post the directory with saved changes
+    .directory refresh               publish all saved changes now
+    .directory auto on|off           optional auto-refresh on role changes (off by default)
     .directory add @Role <desc>      add a section (members auto-list from the role)
     .directory members @Role @a @b   hand-pick the members shown
     .directory members @Role auto    go back to the role's members
@@ -4912,11 +4961,16 @@ async def cmd_directory(ctx: commands.Context, action: str = "", target: str = "
     rest = (rest or "").strip()
 
     async def save(new_sections: list[dict]) -> None:
+        # Staged: the public post only changes when Refresh is pressed.
         update_config(ctx.guild.id, staffdir_sections=new_sections)
-        await _staffdir_edit_posted(ctx.guild)
+
+    def saved_note() -> str:
+        if cfg.get("staffdir_channel_id") and cfg.get("staffdir_message_id"):
+            return "\n\nPress 🔄 **Refresh** on the posted directory to apply this."
+        return f"\n\nPublish it with `{PREFIX}directory post #channel`."
 
     if action in ("", "show", "preview"):
-        await ctx.send(embed=build_staff_directory(ctx.guild, cfg),
+        await ctx.send(embeds=build_staff_directory(ctx.guild, cfg),
                        allowed_mentions=STAFFDIR_MENTIONS)
         return
 
@@ -4960,7 +5014,7 @@ async def cmd_directory(ctx: commands.Context, action: str = "", target: str = "
             return
         await ctx.send(embed=ui.ok(
             f"Directory posted in {channel.mention}.\n"
-            f"It refreshes automatically whenever you change it here.",
+            f"Edits are staged — press 🔄 **Refresh** on the post to apply them.",
             "Staff directory"))
         return
 
@@ -4968,31 +5022,27 @@ async def cmd_directory(ctx: commands.Context, action: str = "", target: str = "
         text = f"{target} {rest}".strip()
         update_config(ctx.guild.id,
                       staffdir_title=None if text.lower() in ("", "reset", "none", "off") else text)
-        await _staffdir_edit_posted(ctx.guild)
-        await ctx.send(embed=ui.ok("Directory title updated.", "Staff directory"))
+        await ctx.send(embed=ui.ok("Directory title updated." + saved_note(), "Staff directory"))
         return
 
     if action == "intro":
         text = f"{target} {rest}".strip()
         update_config(ctx.guild.id,
                       staffdir_intro=None if text.lower() in ("", "reset", "none", "off") else text)
-        await _staffdir_edit_posted(ctx.guild)
-        await ctx.send(embed=ui.ok("Directory intro updated.", "Staff directory"))
+        await ctx.send(embed=ui.ok("Directory intro updated." + saved_note(), "Staff directory"))
         return
 
     if action == "banner":
         url = f"{target} {rest}".strip()
         if url.lower() in ("off", "none", "reset", "", "0"):
             update_config(ctx.guild.id, staffdir_banner_url=None)
-            await _staffdir_edit_posted(ctx.guild)
-            await ctx.send(embed=ui.ok("Banner image removed.", "Staff directory"))
+            await ctx.send(embed=ui.ok("Banner image removed." + saved_note(), "Staff directory"))
             return
         if not url.startswith(("http://", "https://")):
             await ctx.send(embed=ui.err("Paste a direct image URL (https://...)."))
             return
         update_config(ctx.guild.id, staffdir_banner_url=url)
-        await _staffdir_edit_posted(ctx.guild)
-        await ctx.send(embed=ui.ok("Banner image set.", "Staff directory"))
+        await ctx.send(embed=ui.ok("Banner image set." + saved_note(), "Staff directory"))
         return
 
     if action == "auto":
@@ -5009,7 +5059,7 @@ async def cmd_directory(ctx: commands.Context, action: str = "", target: str = "
                 f"Auto-refresh is **off** — use `{PREFIX}directory refresh` when you want it updated.",
                 "Staff directory"))
         else:
-            cur = get_config(ctx.guild.id).get("staffdir_auto", True)
+            cur = get_config(ctx.guild.id).get("staffdir_auto", False)
             await ctx.send(embed=ui.info(
                 f"Auto-refresh is currently **{'on' if cur else 'off'}**.\n"
                 f"Use `{PREFIX}directory auto on|off`.",
@@ -5034,7 +5084,7 @@ async def cmd_directory(ctx: commands.Context, action: str = "", target: str = "
         await save(sections)
         await ctx.send(embed=ui.ok(
             f"Added **{role.name}** as section **#{len(sections)}**. "
-            f"Members with that role are listed automatically.",
+            f"Members with that role are listed automatically." + saved_note(),
             "Section added"))
         return
 
@@ -5046,7 +5096,8 @@ async def cmd_directory(ctx: commands.Context, action: str = "", target: str = "
             return
         sections[idx]["description"] = rest
         await save(sections)
-        await ctx.send(embed=ui.ok("Section description updated.", "Section saved"))
+        await ctx.send(embed=ui.ok("Section description updated." + saved_note(),
+                                   "Section saved"))
         return
 
     if action in ("members", "member"):
@@ -5059,7 +5110,7 @@ async def cmd_directory(ctx: commands.Context, action: str = "", target: str = "
             sections[idx]["member_ids"] = []
             await save(sections)
             await ctx.send(embed=ui.ok(
-                "Back to automatic — everyone with the role is listed.",
+                "Back to automatic — everyone with the role is listed." + saved_note(),
                 "Members reset"))
             return
         ids = [int(x) for x in re.findall(r"<@!?(\d+)>", rest)]
@@ -5072,8 +5123,8 @@ async def cmd_directory(ctx: commands.Context, action: str = "", target: str = "
         sections[idx]["member_ids"] = valid
         await save(sections)
         await ctx.send(embed=ui.ok(
-            f"Showing **{len(valid)}** hand-picked member(s) in that section.",
-            "Members saved"))
+            f"Showing **{len(valid)}** hand-picked member(s) in that section."
+            + saved_note(), "Members saved"))
         return
 
     if action in ("remove", "delete", "del"):
@@ -5086,8 +5137,8 @@ async def cmd_directory(ctx: commands.Context, action: str = "", target: str = "
         role = ctx.guild.get_role(removed.get("role_id") or 0)
         await save(sections)
         await ctx.send(embed=ui.ok(
-            f"Removed the **{role.name if role else 'section'}** section.",
-            "Section removed"))
+            f"Removed the **{role.name if role else 'section'}** section."
+            + saved_note(), "Section removed"))
         return
 
     if action in ("move", "reorder", "order"):
@@ -5111,7 +5162,8 @@ async def cmd_directory(ctx: commands.Context, action: str = "", target: str = "
         sec = sections.pop(idx)
         sections.insert(new, sec)
         await save(sections)
-        await ctx.send(embed=ui.ok(f"Moved it to position **#{new + 1}**.", "Section reordered"))
+        await ctx.send(embed=ui.ok(f"Moved it to position **#{new + 1}**." + saved_note(),
+                                   "Section reordered"))
         return
 
     if action in ("list", "sections"):
@@ -5142,14 +5194,15 @@ async def cmd_directory(ctx: commands.Context, action: str = "", target: str = "
                 "Are you sure?"))
             return
         await save([])
-        await ctx.send(embed=ui.ok("All directory sections removed.", "Staff directory reset"))
+        await ctx.send(embed=ui.ok("All directory sections removed." + saved_note(),
+                                   "Staff directory reset"))
         return
 
     await ctx.send(embed=ui.info(
         "\n".join([
             f"`{PREFIX}directory post [#channel]` — post the directory",
-            f"`{PREFIX}directory refresh` — update it now (or use the 🔄 button)",
-            f"`{PREFIX}directory auto on|off` — auto-refresh on role changes",
+            f"`{PREFIX}directory refresh` — publish saved changes (or use the 🔄 button)",
+            f"`{PREFIX}directory auto on|off` — optional auto-refresh (off by default)",
             f"`{PREFIX}directory add @Role <desc>` — add a section",
             f"`{PREFIX}directory members @Role @a @b` — hand-pick members",
             f"`{PREFIX}directory members @Role auto` — back to the role's members",
