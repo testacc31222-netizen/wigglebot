@@ -4741,6 +4741,13 @@ def _section_index(guild: discord.Guild, sections: list[dict], raw: str) -> int 
     return None
 
 
+def _staffdir_member_label(member) -> str:
+    """Readable @name label — never a raw <@id> if a mention won't resolve."""
+    name = (getattr(member, "display_name", "") or getattr(member, "name", "")
+            or "member")
+    return f"@{discord.utils.escape_markdown(name)}"
+
+
 def _staffdir_section_block(guild: discord.Guild, sec: dict,
                             limit: int = 2400) -> str:
     """One section rendered like a rich-text staff card.
@@ -4771,10 +4778,11 @@ def _staffdir_section_block(guild: discord.Guild, sec: dict,
         chosen: list[str] = []
         used = 0
         for m in members:
-            piece = m.mention if not chosen else " • " + m.mention
+            label = _staffdir_member_label(m)
+            piece = label if not chosen else " • " + label
             if used + len(piece) > remaining - 18:
                 break
-            chosen.append(m.mention)
+            chosen.append(label)
             used += len(piece)
         if chosen:
             row = " • ".join(chosen)
