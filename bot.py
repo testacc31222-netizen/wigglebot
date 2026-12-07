@@ -458,6 +458,8 @@ bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
 # runtime state
 join_times: dict[int, deque] = defaultdict(deque)   # guild_id -> deque[datetime]
 raid_active: dict[int, bool] = defaultdict(bool)
+raid_pending: dict[int, dict] = {}                  # guild_id -> alert awaiting .raid_yes/.raid_no
+RAID_CONFIRM_TIMEOUT_S = 300                        # alert auto-expires after 5 minutes
 raid_lock_task: dict[int, asyncio.Task] = {}
 previous_verification: dict[int, discord.VerificationLevel] = {}
 perm_snapshot: dict[int, dict[int, tuple[int, int]]] = {}  # guild -> channel -> (@everyone allow, deny)
@@ -719,15 +721,77 @@ async def schedule_auto_unlock(guild: discord.Guild, cfg: dict) -> None:
     raid_lock_task[guild.id] = asyncio.create_task(_unlock_later())
 
 
-# ---------- raid response (ORDER MATTERS: lock down FIRST, then ban) ----------
+# ---------- raid response (confirmation first, then lock down, then ban) ----------
 
 async def trigger_raid(guild: discord.Guild, cfg: dict, recent_members: list[discord.Member]) -> None:
+    """Mass-join detected — alert an admin and wait for .raid_yes.
+
+    Nothing is locked or punished until an admin confirms with .raid_yes.
+    Legitimate large joins (partners, events) can be cleared with .raid_no.
+    """
+    if raid_active.get(guild.id):
+        return
+    now = time.time()
+    pending = raid_pending.get(guild.id)
+    if pending and now - pending["at"] < RAID_CONFIRM_TIMEOUT_S:
+        return  # already waiting on confirmation
+
+    # Identify the initiator now, while invite data is still cached.
+    initiator, why = identify_initiator(guild, recent_members)
+
+    raid_pending[guild.id] = {
+        "at": now,
+        "members": list(recent_members),
+        "initiator": initiator,
+        "why": why,
+    }
+
+    names = "\n".join(f"• {m} (`{m.id}`)" for m in recent_members[:10]) or "—"
+    em = ui.embed(
+        "🚨 Possible raid — confirmation required",
+        (f"**{len(recent_members)} joins** in "
+         f"**{cfg['join_threshold_seconds']}s** (threshold: {cfg['join_threshold_count']}).\n"
+         f"Suspected initiator: **{initiator or 'unknown'}**\n"
+         f"_Why: {why}_\n\n"
+         "**No one has been punished and the server is NOT locked.**"),
+        "warning", footer=f"{ui.FOOTER} • security")
+    em.add_field(name="Recent joins", value=names[:1024], inline=False)
+    em.add_field(
+        name="Respond",
+        value=(f"`{PREFIX}raid_yes` — lock down and punish\n"
+               f"`{PREFIX}raid_no` — dismiss, no action taken\n"
+               f"Expires in **{RAID_CONFIRM_TIMEOUT_S // 60} min** (nothing happens on expiry)."),
+        inline=False)
+    owner_ping = f"<@{guild.owner_id}>" if guild.owner_id else ""
+    await send_log(guild, owner_ping, embed=em, event="raid")
+
+    # Auto-expire the alert so a forgotten confirmation does nothing.
+    async def _expire(stamp: float) -> None:
+        await asyncio.sleep(RAID_CONFIRM_TIMEOUT_S)
+        if raid_pending.get(guild.id, {}).get("at") == stamp:
+            raid_pending.pop(guild.id, None)
+            await send_log(guild, "", event="raid", embed=ui.embed(
+                "⌛ Raid alert expired",
+                "Nobody confirmed the alert, so **no action was taken**.",
+                "info", footer=f"{ui.FOOTER} • security"))
+    try:
+        asyncio.create_task(_expire(now))
+    except RuntimeError:
+        pass
+
+
+async def execute_raid(guild: discord.Guild, cfg: dict,
+                       recent_members: list[discord.Member],
+                       initiator: discord.Member | None = None,
+                       why: str = "") -> None:
+    """Actually lock down and punish — only called after .raid_yes."""
     if raid_active.get(guild.id):
         return
     raid_active[guild.id] = True
 
     # Identify the initiator BEFORE lockdown deletes invites (uses cached data).
-    initiator, why = identify_initiator(guild, recent_members)
+    if initiator is None:
+        initiator, why = identify_initiator(guild, recent_members)
 
     # STEP 1 — LOCK DOWN first, before any kick/ban. Await it so no
     # punishment runs concurrently with an unlocked server.
@@ -2796,16 +2860,102 @@ async def cmd_raidmode(ctx: commands.Context, state: str = "") -> None:
                                       "error" if active else "success", footer=ui.FOOTER))
 
 
+async def _raid_confirm(ctx: commands.Context, confirmed: bool) -> None:
+    """Shared handler for .raid_yes / .raid_no / .raid yes|no."""
+    pending = raid_pending.pop(ctx.guild.id, None)
+    if not pending:
+        state = ("🔴 raid mode is **ON** — use `.unlock`"
+                 if raid_active.get(ctx.guild.id) else "🟢 all clear")
+        await ctx.send(embed=ui.info(
+            f"No raid alert is waiting for confirmation ({state}).",
+            "Nothing to confirm"))
+        return
+    if not confirmed:
+        raid_active[ctx.guild.id] = False
+        # Clear the burst window so the same legitimate wave can't re-alert.
+        try:
+            join_times[ctx.guild.id].clear()
+        except Exception:
+            pass
+        await ctx.send(embed=ui.ok(
+            "Alert dismissed — **no one was punished** and the server was **not** locked.",
+            "Raid alert dismissed"))
+        await send_log(ctx.guild, "", event="raid", embed=ui.embed(
+            "✅ Raid alert dismissed",
+            f"Dismissed by {ctx.author.mention}. No action taken.",
+            "success", footer=f"{ui.FOOTER} • security"))
+        return
+    if time.time() - pending["at"] > RAID_CONFIRM_TIMEOUT_S:
+        await ctx.send(embed=ui.warn(
+            "That alert already expired, so nothing was done. "
+            f"Check `{PREFIX}raidstatus` and use `{PREFIX}lockdown` / "
+            f"`{PREFIX}unlock` manually if needed.",
+            "Alert expired"))
+        return
+    await ctx.send(embed=ui.warn(
+        "Confirmed — locking down and punishing the suspected raiders now.",
+        "🚨 Raid confirmed"))
+    await execute_raid(ctx.guild, get_config(ctx.guild.id),
+                       pending["members"], pending.get("initiator"),
+                       pending.get("why", ""))
+
+
+@bot.command(name="raid_yes", aliases=["raidyes", "raidconfirm"])
+@admin_only()
+async def cmd_raid_yes(ctx: commands.Context) -> None:
+    """Confirm a pending raid alert, then lock down and punish."""
+    await _raid_confirm(ctx, True)
+
+
+@bot.command(name="raid_no", aliases=["raidno", "raiddismiss"])
+@admin_only()
+async def cmd_raid_no(ctx: commands.Context) -> None:
+    """Dismiss a pending raid alert without punishing or locking anything."""
+    await _raid_confirm(ctx, False)
+
+
+@bot.command(name="raid")
+@admin_only()
+async def cmd_raid(ctx: commands.Context, action: str = "") -> None:
+    """`.raid yes` / `.raid no` (and `.raid` for status)."""
+    action = action.lower().strip()
+    if action in ("yes", "y", "confirm", "approve", "on"):
+        await _raid_confirm(ctx, True)
+    elif action in ("no", "n", "dismiss", "cancel", "deny", "off"):
+        await _raid_confirm(ctx, False)
+    else:
+        pending = raid_pending.get(ctx.guild.id)
+        if pending:
+            age = int(time.time() - pending["at"])
+            await ctx.send(embed=ui.info(
+                f"Raid alert pending for **{age}s** "
+                f"({len(pending['members'])} join(s)).\n"
+                f"`{PREFIX}raid_yes` to confirm · `{PREFIX}raid_no` to dismiss.",
+                "🟡 Raid alert pending"))
+        else:
+            active = raid_active.get(ctx.guild.id, False)
+            await ctx.send(embed=ui.embed(
+                "🛡️ Raid mode",
+                f"No alert pending. Server **{'locked' if active else 'all clear'}**.",
+                "error" if active else "success", footer=ui.FOOTER))
+
+
 @bot.command(name="raidstatus")
 async def cmd_status(ctx: commands.Context) -> None:
     """Anti-raid guard status. Usage: .raidstatus"""
     cfg = get_config(ctx.guild.id)
     dq = join_times.get(ctx.guild.id, deque())
     active = raid_active.get(ctx.guild.id, False)
+    pending = raid_pending.get(ctx.guild.id)
     em = ui.embed("🛡️  Anti-Raid Status", kind="brand",
                   footer=f"{ui.FOOTER} • guard")
-    em.description = ("> 🔴 **RAID MODE ACTIVE** — server locked down" if active
-                      else "> 🟢 **Standing guard** — all clear")
+    if active:
+        em.description = "> 🔴 **RAID MODE ACTIVE** — server locked down"
+    elif pending:
+        em.description = (f"> 🟡 **Awaiting confirmation** — `{PREFIX}raid_yes` "
+                          f"or `{PREFIX}raid_no` (no action taken yet)")
+    else:
+        em.description = "> 🟢 **Standing guard** — all clear"
     em.add_field(name="Burst detector",
                  value=f"**{len(dq)}** / {cfg['join_threshold_count']} joins "
                        f"per {cfg['join_threshold_seconds']}s",
