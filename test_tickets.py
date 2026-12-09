@@ -91,6 +91,64 @@ class TicketTests(unittest.TestCase):
                                         opener, staff_role)
         self.assertEqual([m.id for m in invitees], [1, 100])
 
+    # ---- ticketsetup target parsing (picker mentions or pasted IDs) ----
+
+    TICKET_CH = 1579237355024416952
+    STAFF_ROLE = 1580366184774111414
+    LOG_CH = 1579241135019130880
+
+    def _target_ctx(self, picker_chans=(), picker_roles=()):
+        channels = {
+            self.TICKET_CH: NS(id=self.TICKET_CH, mention=f"<#{self.TICKET_CH}>"),
+            self.LOG_CH: NS(id=self.LOG_CH, mention=f"<#{self.LOG_CH}>"),
+        }
+        roles = {self.STAFF_ROLE: NS(id=self.STAFF_ROLE, mention=f"<@&{self.STAFF_ROLE}>")}
+        guild = NS(get_channel=lambda cid: channels.get(cid),
+                   get_role=lambda rid: roles.get(rid))
+        ctx = NS(guild=guild,
+                 message=NS(channel_mentions=list(picker_chans),
+                            role_mentions=list(picker_roles)))
+        return ctx, channels, roles
+
+    def test_ticketsetup_targets_explicit_raw_ids(self):
+        ctx, channels, roles = self._target_ctx()  # empty picker mentions, like pasted text
+        args = f"<#{self.TICKET_CH}> <@&{self.STAFF_ROLE}> <#{self.LOG_CH}>"
+        chans, found_roles, unresolved = bot._parse_ticketsetup_targets(ctx, args)
+        self.assertEqual([c.id for c in chans], [self.TICKET_CH, self.LOG_CH])
+        self.assertEqual([r.id for r in found_roles], [self.STAFF_ROLE])
+        self.assertEqual(unresolved, [])
+
+    def test_ticketsetup_targets_bare_ids_in_order(self):
+        ctx, channels, roles = self._target_ctx()
+        args = f"{self.TICKET_CH} {self.STAFF_ROLE} {self.LOG_CH}"
+        chans, found_roles, unresolved = bot._parse_ticketsetup_targets(ctx, args)
+        self.assertEqual([c.id for c in chans], [self.TICKET_CH, self.LOG_CH])
+        self.assertEqual([r.id for r in found_roles], [self.STAFF_ROLE])
+        self.assertEqual(unresolved, [])
+
+    def test_ticketsetup_targets_picker_mentions_still_work(self):
+        _, channels, roles = self._target_ctx()
+        ctx, _, _ = self._target_ctx(
+            picker_chans=[channels[self.TICKET_CH], channels[self.LOG_CH]],
+            picker_roles=[roles[self.STAFF_ROLE]])
+        chans, found_roles, unresolved = bot._parse_ticketsetup_targets(ctx, "")
+        self.assertEqual([c.id for c in chans], [self.TICKET_CH, self.LOG_CH])
+        self.assertEqual([r.id for r in found_roles], [self.STAFF_ROLE])
+        self.assertEqual(unresolved, [])
+        # Typed duplicates of picker mentions must not double up.
+        chans, found_roles, _ = bot._parse_ticketsetup_targets(
+            ctx, f"<#{self.TICKET_CH}> <@&{self.STAFF_ROLE}>")
+        self.assertEqual([c.id for c in chans], [self.TICKET_CH, self.LOG_CH])
+        self.assertEqual([r.id for r in found_roles], [self.STAFF_ROLE])
+
+    def test_ticketsetup_targets_unknown_ids_unresolved(self):
+        ctx, channels, roles = self._target_ctx()
+        chans, found_roles, unresolved = bot._parse_ticketsetup_targets(
+            ctx, f"<#999999999999999999> <@&{self.STAFF_ROLE}>")
+        self.assertEqual(chans, [])
+        self.assertEqual([r.id for r in found_roles], [self.STAFF_ROLE])
+        self.assertEqual(unresolved, [999999999999999999])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4679,18 +4679,78 @@ async def cmd_ticket(ctx: commands.Context, *, subject: str = "") -> None:
     await ctx.send(embed=ui.ok(f"Ticket opened: {thread.mention}", "Ticket"))
 
 
+def _parse_ticketsetup_targets(ctx, args: str = ""):
+    """Resolve ticketsetup targets from picker mentions OR typed/pasted IDs.
+
+    Discord picker mentions populate ``channel_mentions``/``role_mentions``, but
+    IDs pasted as raw text (``<#123...>``, ``<@&123...>``, or bare numbers) often
+    arrive as plain text with empty mention lists. Accept both, in typed order:
+    ticket channel, staff role, optional log channel.
+    Returns ``(channels, roles, unresolved_ids)``.
+    """
+    guild = getattr(ctx, "guild", None)
+    chans: list = []
+    roles: list = []
+
+    def _add(lst, obj) -> None:
+        if obj is not None and all(getattr(o, "id", None) != getattr(obj, "id", None)
+                                   for o in lst):
+            lst.append(obj)
+
+    message = getattr(ctx, "message", None)
+    for ch in getattr(message, "channel_mentions", None) or []:
+        _add(chans, ch)
+    for role in getattr(message, "role_mentions", None) or []:
+        _add(roles, role)
+
+    text = args or ""
+    typed_chans = [int(x) for x in re.findall(r"<#(\d+)>", text)]
+    typed_roles = [int(x) for x in re.findall(r"<@&(\d+)>", text)]
+    if not typed_chans and not typed_roles:
+        bare = [int(x) for x in re.findall(r"\b\d{17,20}\b", text)]
+        if len(bare) >= 2:  # bare order assumed: channel, role, [log channel]
+            typed_chans = [bare[0], *bare[2:]]
+            typed_roles = [bare[1]]
+        elif bare:
+            typed_chans = bare
+
+    unresolved: list[int] = []
+    for cid in typed_chans:
+        ch = guild.get_channel(cid) if guild is not None else None
+        if ch is None:
+            unresolved.append(cid)
+        else:
+            _add(chans, ch)
+    for rid in typed_roles:
+        role = guild.get_role(rid) if guild is not None else None
+        if role is None:
+            unresolved.append(rid)
+        else:
+            _add(roles, role)
+    return chans, roles, unresolved
+
+
 @bot.command(name="ticketsetup")
 @owner_or_admin()
 async def cmd_ticketsetup(ctx: commands.Context, *, args: str = "") -> None:
-    chans = list(ctx.message.channel_mentions)
-    roles = list(ctx.message.role_mentions)
+    chans, roles, unresolved = _parse_ticketsetup_targets(ctx, args)
     if not chans or not roles:
+        detail = ""
+        if unresolved:
+            detail = ("\nI couldn't find these IDs in this server: "
+                      + ", ".join(str(x) for x in unresolved) + ".")
         await ctx.send(embed=ui.info(
-            f"Usage: `{PREFIX}ticketsetup #ticket-channel @StaffRole [#log-channel]`",
+            f"Usage: `{PREFIX}ticketsetup #ticket-channel @StaffRole [#log-channel]`"
+            f"{detail}\nYou can pick the channel/role, or paste their IDs.",
             "Ticket setup"))
         return
     ch, role = chans[0], roles[0]
     logch = chans[1] if len(chans) > 1 else None
+    if not isinstance(ch, discord.TextChannel):
+        await ctx.send(embed=ui.err(
+            f"{ch.mention} isn't a text channel — tickets need a text channel to "
+            "open threads in."))
+        return
     update_config(
         ctx.guild.id,
         ticket_enabled=True,
