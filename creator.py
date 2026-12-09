@@ -11,6 +11,7 @@ Storage lives in DATA_DIR/creator.json so redeploys do not wipe progress.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 import random
@@ -23,7 +24,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 import aiohttp
 import discord
 
-BUILD = "2026-12-08.2"  # bump on every push; printed at startup
+BUILD = "2026-12-08.3"  # bump on every push; printed at startup
 
 bm = None
 _bot = None
@@ -2017,7 +2018,13 @@ class ReviewView(discord.ui.View):
         try:
             await interaction.response.defer()
             if approve:
-                await approve_submission(interaction.guild, sub, interaction.user, source="button")
+                res = await approve_submission(interaction.guild, sub, interaction.user, source="button")
+                if not res.get("ok"):
+                    await interaction.followup.send(
+                        f"Could not approve `{sid}`: {res.get('error') or 'unknown error'}. "
+                        "No credits were awarded — the video stays in review.",
+                        ephemeral=True)
+                    return
             else:
                 await reject_submission(interaction.guild, sub, interaction.user,
                                         "Rejected in staff review.", source="button")
@@ -2352,6 +2359,16 @@ async def approve_submission(guild, sub: dict, staff: discord.abc.User, source="
     g = gdata(guild.id)
     if sub.get("status") in ("approved", "rejected"):
         return {"ok": False, "error": f"Already {sub['status']}."}
+    # Snapshot first: credits are only announced (showcase/✅/receipt) AFTER they
+    # are safely saved. If the save fails, roll back so the bot never says
+    # "approved" for credits that do not actually stick — and send the video
+    # back to staff review instead of losing it.
+    snapshot = {
+        "sub": copy.deepcopy(sub),
+        "credits": copy.deepcopy(g.get("credits", {})),
+        "ledger": copy.deepcopy(g.get("ledger", [])),
+        "missions": copy.deepcopy(g.get("missions", {})),
+    }
     amount = credits_for(g, sub["user_id"], (sub.get("checks") or {}).get("duration_s"),
                          commit=True)
     sub["status"] = "approved"
@@ -2367,6 +2384,20 @@ async def approve_submission(guild, sub: dict, staff: discord.abc.User, source="
     if amount["mission"]:
         sub["mission_bonus"] = amount["mission"]
         sub["mission_notes"] = amount["notes"]
+    if not save():
+        g["credits"] = snapshot["credits"]
+        g["ledger"] = snapshot["ledger"]
+        g["missions"] = snapshot["missions"]
+        sub.clear()
+        sub.update(snapshot["sub"])
+        sub["status"] = "needs_review"
+        sub["reasons"] = ["Approved, but the credits could not be saved — staff check needed."]
+        save()  # best effort: persist the needs_review state
+        print(f"[creator] approve save failed for {sub.get('id')} — rolled back, sent to review")
+        return {"ok": False,
+                "error": "Credits could not be saved, so nothing was awarded. "
+                         "The video was sent back to staff review.",
+                "credits": 0}
     approved_ch = await _channel(guild, "approved_channel")
     if approved_ch:
         msg = await _send(approved_ch, content=showcase_content(sub))
@@ -2522,12 +2553,24 @@ async def process_submission(guild, author: discord.Member, url: str,
     if auto:
         result = await approve_submission(guild, sub, guild.me, source="auto")
         sub = g["submissions"][sid]
-        if message:
-            try:
-                await message.add_reaction("✅")
-            except (discord.Forbidden, discord.HTTPException):
-                pass
-        return {"ok": True, "auto": True, "id": sid, "credits": result.get("credits", 0)}
+        if result.get("ok"):
+            if message:
+                try:
+                    await message.add_reaction("✅")
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+            return {"ok": True, "auto": True, "id": sid, "credits": result.get("credits", 0)}
+        if sub.get("status") == "approved":
+            # A racing duplicate approval already credited this video.
+            if message:
+                try:
+                    await message.add_reaction("✅")
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+            return {"ok": True, "auto": True, "id": sid,
+                    "credits": sub.get("credits", 0)}
+        print(f"[creator] auto-approve did not stick for {sid}: {result.get('error')}")
+        # Fall through to staff review below — no ✅, no credits lost silently.
 
     sub["status"] = "needs_review"
     review_ch = await _channel(guild, "review_channel")

@@ -194,6 +194,52 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         saved = json.loads(creator.DATA_FILE.read_text(encoding="utf-8"))
         self.assertEqual(saved["guilds"]["42"]["submissions"][res["id"]]["status"], "approved")
 
+    async def test_approve_rolls_back_when_save_fails(self):
+        g = creator.gdata(self.guild.id)
+        sub = {"id": "VC-TEST01", "user_id": str(self.member.id),
+               "status": "needs_review", "title": "TikTok vid", "platform": "tiktok",
+               "url": "https://www.tiktok.com/@x/video/1",
+               "checks": {"duration_s": None}, "reasons": []}
+        g["submissions"][sub["id"]] = sub
+        orig_save = creator.save
+        creator.save = lambda: False
+        try:
+            res = await creator.approve_submission(self.guild, sub, self.staff,
+                                                   source="button")
+        finally:
+            creator.save = orig_save
+        self.assertFalse(res["ok"])
+        self.assertEqual(creator.credits(g, self.member.id), 0)
+        self.assertNotIn("credits", sub)
+        self.assertEqual(sub["status"], "needs_review")
+        self.assertIn("could not be saved", " ".join(sub["reasons"]))
+        self.assertEqual(len(self.guild.channels["approved"].sent), 0)
+
+    async def test_auto_approve_save_failure_reviews_without_checkmark(self):
+        async def fake_inspect(url, creator_doc, settings, session=None):
+            return self.checks("approve")
+        orig_inspect = creator.inspect_video
+        orig_save = creator.save
+        creator.inspect_video = fake_inspect
+        creator.save = lambda: False
+        try:
+            msg = FakeMessage(self.guild.channels["submissions"], self.member,
+                              "https://youtu.be/abc123")
+            res = await creator.process_submission(self.guild, self.member,
+                                                   msg.content, msg)
+        finally:
+            creator.inspect_video = orig_inspect
+            creator.save = orig_save
+        self.assertFalse(res["auto"])
+        self.assertNotIn("✅", msg.reactions)
+        self.assertIn("🕵️", msg.reactions)
+        g = creator.gdata(self.guild.id)
+        sub = g["submissions"][res["id"]]
+        self.assertEqual(sub["status"], "needs_review")
+        self.assertEqual(creator.credits(g, self.member.id), 0)
+        self.assertEqual(len(self.guild.channels["review"].sent), 1)
+        self.assertEqual(len(self.guild.channels["approved"].sent), 0)
+
     async def test_forum_post_is_processed_as_a_submission(self):
         forum = self.guild.channels["submissions"]
         thread = FakeThread(self.guild, forum)
