@@ -23,7 +23,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 import aiohttp
 import discord
 
-BUILD = "2026-12-08.1"  # bump on every push; printed at startup
+BUILD = "2026-12-08.2"  # bump on every push; printed at startup
 
 bm = None
 _bot = None
@@ -89,6 +89,7 @@ DEFAULTS = {
     "submissions_channel": 0,
     "review_channel": 0,
     "approved_channel": 0,
+    "command_channel": 0,
     "min_seconds": 10,
     "min_seconds_custom": False,
     "auto_approve": True,
@@ -1102,8 +1103,9 @@ def tutorial_embed(member=None) -> discord.Embed:
         "Pasting your channel page link works too (`youtube.com/@you` is fine, "
         "`https://` optional). Linked a wrong one? `.creator unlink youtube`, then link again.\n\n"
         "**Step 2 — Post your video**\n"
-        "Paste the video link in the submissions channel, **or** run "
-        "`.creator submit <video link>` anywhere. Keep it public — private/deleted "
+        "Paste the video link in the submissions channel, **or** press "
+        "**Submit video** in the creator command channel (or run "
+        "`.creator submit <video link>` there). Keep it public — private/deleted "
         "links can't be checked and go to staff review.\n\n"
         "**Step 3 — Get paid in credits**\n"
         "Approved videos land instantly (✅) or after a staff look (🕵️). Then:\n"
@@ -1136,6 +1138,73 @@ def tutorial_embed(member=None) -> discord.Embed:
     if len(steps) > cut:
         em.add_field(name="If something fails", value=steps[cut:cut + 1024], inline=False)
     return em
+
+
+def panel_embed(guild=None, g: dict | None = None) -> discord.Embed:
+    """Creator command channel panel — buttons cover the common jobs, no typing needed."""
+    body = (
+        "Everything creator-related happens in this channel, so chat stays clean.\n\n"
+        "📖 **How it works** — the 3-step tutorial (link → post → earn)\n"
+        "🔗 **Link channel** — paste your `@handle youtube` or channel link\n"
+        "🎬 **Submit video** — paste a public video link and get credits\n"
+        "📊 **My progress** — your credits, tier, gold and this week's missions\n"
+        "🛍️ **Shop** — spend credits on rewards\n\n"
+        "Prefer typing? `.creator progress`, `.creator link @handle youtube` and "
+        "`.creator submit <link>` all work here too."
+    )
+    if bm is not None and getattr(bm, "ui", None) is not None:
+        return bm.ui.embed("🎬 Creator commands", body, "info",
+                           footer="Wigglesworth • creator rewards")
+    return discord.Embed(title="🎬 Creator commands", description=body,
+                         color=discord.Color.blurple())
+
+
+def command_channel_id(g: dict | None) -> int:
+    try:
+        return int((g or {}).get("settings", {}).get("command_channel") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _author_is_staff(author) -> bool:
+    try:
+        return bool(author is not None and is_staff(author))
+    except Exception:  # noqa: BLE001 - partial test doubles etc.
+        return False
+
+
+def needs_command_channel(ctx, g: dict | None) -> bool:
+    """True when a non-staff creator used a creator command outside the command channel."""
+    cid = command_channel_id(g)
+    if not cid:
+        return False
+    if _author_is_staff(getattr(ctx, "author", None)):
+        return False
+    channel = getattr(ctx, "channel", None)
+    if channel is not None and (getattr(channel, "id", None) == cid
+                                or getattr(channel, "parent_id", None) == cid):
+        return False
+    return True
+
+
+async def _creator_redirect(ctx, g: dict) -> None:
+    cid = command_channel_id(g)
+    text = (f"Creator commands live in <#{cid}> — please use them there so chat "
+            "stays clean. The buttons there (link, submit, progress, shop) work too.")
+    message = getattr(ctx, "message", None)
+    if message is not None and hasattr(message, "reply"):
+        await _reply_temp(message, text, seconds=25)
+        try:
+            await message.delete(delay=25)
+        except TypeError:
+            try:
+                await message.delete()
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+    else:
+        await ctx.reply(text, mention_author=False)
 
 
 def _link_help_text(checks: dict, creator_doc: dict | None = None) -> str | None:
@@ -2144,6 +2213,138 @@ class ShopBuyView(discord.ui.View):
             "Staff will follow up to deliver it.", mention_author=False)
 
 
+class CreatorLinkModal(discord.ui.Modal, title="Link your channel"):
+    """Panel shortcut for `.creator link` — handle + platform, or a channel link."""
+
+    channel_input = discord.ui.TextInput(
+        label="Channel handle or link",
+        placeholder="@YourHandle youtube  ·  or paste youtube.com/@you",
+        min_length=2, max_length=200, required=True)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "Use this inside the server.", ephemeral=True)
+            return
+        g = gdata(interaction.guild_id)
+        resolved = await resolve_channel_input(str(self.channel_input.value))
+        if not resolved.get("ok"):
+            if resolved.get("is_video"):
+                await interaction.response.send_message(
+                    "That looks like a **video** link, not a channel. Tap your channel "
+                    "name on the video, copy the channel page link — or just type your "
+                    "handle, e.g. `@YourHandle youtube`.", ephemeral=True)
+            else:
+                await interaction.response.send_message(
+                    f"I couldn't use that. {resolved.get('error')}\n"
+                    "Try `@YourHandle youtube`, `@you tiktok`, or `youtube.com/@you`.",
+                    ephemeral=True)
+            return
+        creator = g["creators"].setdefault(str(interaction.user.id), {})
+        entry = link_channel(creator, resolved)
+        save()
+        plat_label = platform_label(resolved["platform"])
+        handle_txt = f" (`@{entry['handle']}`)" if entry.get("handle") else ""
+        via = (" Found the channel from that video link for you."
+               if resolved.get("resolved_from_video") else "")
+        await interaction.response.send_message(
+            f"✅ Linked your **{plat_label}** channel{handle_txt}: {entry['url']}{via}\n"
+            "Now press **Submit video**, or post in the submissions channel.",
+            ephemeral=True)
+
+
+class CreatorSubmitModal(discord.ui.Modal, title="Submit a video"):
+    """Panel shortcut for `.creator submit <link>`."""
+
+    video_input = discord.ui.TextInput(
+        label="Video link",
+        placeholder="Paste a public YouTube / TikTok / Twitch link",
+        min_length=4, max_length=500, required=True)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "Use this inside the server.", ephemeral=True)
+            return
+        url = extract_url(str(self.video_input.value))
+        if not url:
+            await interaction.response.send_message(
+                "That doesn't look like a video link. Copy it from the video page.",
+                ephemeral=True)
+            return
+        g = gdata(interaction.guild_id)
+        member = interaction.user
+        if not isinstance(member, discord.Member):
+            await interaction.response.send_message(
+                "This can only be used by server members.", ephemeral=True)
+            return
+        if not has_creator_role(member, g):
+            await interaction.response.send_message(
+                "Only Content Creators can submit videos.", ephemeral=True)
+            return
+        res = await process_submission(interaction.guild, member, url, None, g)
+        if not res.get("ok"):
+            await interaction.response.send_message(
+                f"Not submitted: {res.get('error')}", ephemeral=True)
+        elif res.get("auto"):
+            await interaction.response.send_message(
+                f"Approved automatically ✅ `{res['id']}` — "
+                f"+{fmt_int(res.get('credits'))} credits.", ephemeral=True)
+        else:
+            help_text = _link_help_text(res.get("checks") or {},
+                                        g["creators"].get(str(member.id), {}))
+            msg = f"Sent to staff review 🕵️ `{res['id']}`"
+            reasons = res.get("reasons") or []
+            if reasons:
+                msg += "\nWhy: " + " ".join(f"• {r}" for r in reasons)
+            if help_text:
+                msg += f"\n**Fix:** {help_text}"
+            await interaction.response.send_message(msg, ephemeral=True)
+
+
+class CreatorPanelView(discord.ui.View):
+    """Persistent buttons for the creator command channel — no commands to type."""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="How it works", style=discord.ButtonStyle.secondary,
+                       emoji="📖", custom_id="creator:panel:tutorial")
+    async def tutorial_btn(self, interaction: discord.Interaction, _):
+        await interaction.response.send_message(
+            embed=tutorial_embed(interaction.user), ephemeral=True)
+
+    @discord.ui.button(label="Link channel", style=discord.ButtonStyle.primary,
+                       emoji="🔗", custom_id="creator:panel:link")
+    async def link_btn(self, interaction: discord.Interaction, _):
+        await interaction.response.send_modal(CreatorLinkModal())
+
+    @discord.ui.button(label="Submit video", style=discord.ButtonStyle.primary,
+                       emoji="🎬", custom_id="creator:panel:submit")
+    async def submit_btn(self, interaction: discord.Interaction, _):
+        await interaction.response.send_modal(CreatorSubmitModal())
+
+    @discord.ui.button(label="My progress", style=discord.ButtonStyle.secondary,
+                       emoji="📊", custom_id="creator:panel:progress")
+    async def progress_btn(self, interaction: discord.Interaction, _):
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "This can only be used by server members.", ephemeral=True)
+            return
+        g = gdata(interaction.guild_id)
+        await interaction.response.send_message(
+            embed=progress_embed(interaction.guild, g, interaction.user),
+            ephemeral=True)
+
+    @discord.ui.button(label="Shop", style=discord.ButtonStyle.secondary,
+                       emoji="🛍️", custom_id="creator:panel:shop")
+    async def shop_btn(self, interaction: discord.Interaction, _):
+        g = gdata(interaction.guild_id) if interaction.guild_id else None
+        member = interaction.user if isinstance(interaction.user, discord.Member) else None
+        await interaction.response.send_message(
+            embed=shop_embed(g, member), view=ShopBuyView(), ephemeral=True)
+
+
 # ---------- decisions ----------
 
 async def approve_submission(guild, sub: dict, staff: discord.abc.User, source="command",
@@ -2545,6 +2746,7 @@ async def _lookup_member_id(guild, username: str) -> str:
 # ---------- command router ----------
 
 HELP = """**New here? Start with `.creator tutorial`** — link, post, earn in 3 steps.
+Your server may have a **creator command channel** — if a command here points you elsewhere, use the buttons there (tutorial / link / submit / progress / shop, no typing needed).
 **Creator commands**
 `.creator progress` — your credits, tier, monthly gold, and weekly missions
 `.creator link @handle youtube` — link your channel (once per platform; channel page links work too)
@@ -2579,6 +2781,8 @@ HELP = """**New here? Start with `.creator tutorial`** — link, post, earn in 3
 `.creator refund <id>` — refund a purchase and return credits
 `.creator sync` — pull approved creator channels from the site
 `.creator tutorialpanel [#channel]` — post the creator tutorial embed
+`.creator commandchannel #channel` — dedicated creator command channel (posts the button panel there; `off` clears it)
+`.creator panel [#channel]` — post the creator button panel and set that as the command channel
 `.creator submissions` — latest submissions
 `.creator approve <id>` — approve and award credits
 `.creator reject <id> [reason]` — reject a submission
@@ -2592,6 +2796,10 @@ async def cmd_creator(ctx, *, args: str = "") -> None:
     sub = parts[0].lower() if parts else ""
     rest = (args or "").strip()[len(sub):].strip() if sub else ""
     g = gdata(ctx.guild.id)
+
+    if needs_command_channel(ctx, g):
+        await _creator_redirect(ctx, g)
+        return
 
     if sub in ("", "help"):
         em = bm.ui.embed("🎬 Creator rewards", HELP, "info",
@@ -2622,7 +2830,7 @@ async def cmd_creator(ctx, *, args: str = "") -> None:
         try:
             em = tutorial_embed(ctx.author)
             if hasattr(target, "send"):
-                await target.send(embed=em, mention_author=False)
+                await target.send(embed=em, view=CreatorPanelView(), mention_author=False)
             else:  # pragma: no cover - exotic channels
                 await ctx.reply(embed=em, mention_author=False)
         except (discord.Forbidden, discord.HTTPException) as exc:
@@ -3023,6 +3231,69 @@ async def cmd_creator(ctx, *, args: str = "") -> None:
         await ctx.reply("Staff only. Try `.creator progress` or `.creator shop`.", mention_author=False)
         return
 
+    if sub in ("panel", "commandpanel"):
+        target = ctx.channel
+        mention_ids = re.findall(r"<#(\d+)>", rest or "")
+        if mention_ids:
+            found_ch = ctx.guild.get_channel(int(mention_ids[0]))
+            if found_ch is not None:
+                target = found_ch
+        if target is None or not hasattr(target, "send"):
+            await ctx.reply("Usage: `.creator panel [#channel]`", mention_author=False)
+            return
+        sent = await _send(target, embed=panel_embed(ctx.guild, g),
+                           view=CreatorPanelView())
+        if sent is None:
+            await ctx.reply(f"I couldn't post the panel in <#{target.id}> — check my "
+                            "View Channel / Send Messages permissions there.",
+                            mention_author=False)
+            return
+        g["settings"]["command_channel"] = target.id
+        if not save():
+            await _save_failed(ctx)
+            return
+        await ctx.reply(f"Creator panel posted in <#{target.id}> and set as the "
+                        "creator command channel. Creator commands used elsewhere "
+                        "will point people there.", mention_author=False)
+        return
+
+    if sub in ("commandchannel", "cmdchannel", "commandschannel", "commands"):
+        if rest.strip().lower() in ("off", "clear", "none", "disable", "0"):
+            g["settings"]["command_channel"] = 0
+            if not save():
+                await _save_failed(ctx)
+                return
+            await ctx.reply("Creator command channel cleared — creator commands "
+                            "work everywhere again.", mention_author=False)
+            return
+        m = re.search(r"<#(\d+)>", rest)
+        mentions = getattr(ctx.message, "channel_mentions", None) or []
+        ch = mentions[0] if mentions else None
+        cid = int(m.group(1)) if m else (ch.id if ch else 0)
+        if not cid and rest.strip().isdigit():
+            cid = int(rest.strip())
+        if not cid:
+            await ctx.reply("Usage: `.creator commandchannel #channel` "
+                            "(or `.creator commandchannel off` to clear it)",
+                            mention_author=False)
+            return
+        g["settings"]["command_channel"] = cid
+        if not save():
+            await _save_failed(ctx)
+            return
+        target = ctx.guild.get_channel(cid)
+        note = ""
+        if target is not None and hasattr(target, "send"):
+            sent = await _send(target, embed=panel_embed(ctx.guild, g),
+                               view=CreatorPanelView())
+            note = (" Panel posted there." if sent is not None else
+                    " I couldn't post the panel there — check my permissions "
+                    "(View Channel / Send Messages).")
+        await ctx.reply(f"Creator command channel set to <#{cid}>.{note} Creator "
+                        "commands used outside it will point people there.",
+                        mention_author=False)
+        return
+
     if sub in ("submitchannel", "reviewchannel", "approvedchannel"):
         m = re.search(r"<#(\d+)>", rest)
         ch = ctx.message.channel_mentions[0] if ctx.message.channel_mentions else None
@@ -3055,6 +3326,7 @@ async def cmd_creator(ctx, *, args: str = "") -> None:
             f"**Submissions:** {_ch('submissions_channel')}{kind}",
             f"**Review:** {_ch('review_channel')}",
             f"**Showcase:** {_ch('approved_channel')}",
+            f"**Command channel:** {_ch('command_channel')}",
             f"**Creator role:** {role.mention if role else '❌ not set'}",
             f"**Reward owner:** {('<@' + str(s.get('owner_id')) + '>') if s.get('owner_id') else 'OWNER_IDS / server owner'}",
             f"**Minimum length:** {s.get('min_seconds', 10)}s",
@@ -3248,6 +3520,7 @@ def setup(bot_module) -> None:
     _bot.add_view(GoldWithdrawalView())
     _bot.add_view(CreatorWithdrawalView())
     _bot.add_view(WithdrawStartView())
+    _bot.add_view(CreatorPanelView())
     try:
         if not getattr(_bot, "_creator_allowance_task", None):
             _bot._creator_allowance_task = asyncio.create_task(_allowance_loop())

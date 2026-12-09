@@ -6615,7 +6615,7 @@ async def cmd_help2(ctx: commands.Context) -> None:
                  inline=False)
     em.add_field(name="🎬 Creators (open + staff)",
                  value=("`.creator tutorial|progress|shop|redeem|leaderboard|link|unlink|submit`\n"
-                         "`staff:` `.creator tutorialpanel` · `.creator submitchannel|reviewchannel|approvedchannel` · "
+                         "`staff:` `.creator tutorialpanel` · `.creator commandchannel #channel` · `.creator panel` · `.creator submitchannel|reviewchannel|approvedchannel` · "
                         "`.creator setrole` · `.creator sync` · `.creator submissions` · "
                         "`.creator approve|reject <id>` · `.creator grant @user <credits>`"),
                  inline=False)

@@ -454,5 +454,89 @@ class ChannelLinkCommandTests(unittest.IsolatedAsyncioTestCase):
                              "https://www.youtube.com/@Rescued")
 
 
+class CommandChannelTests(unittest.TestCase):
+    def test_default_and_id_helper(self):
+        self.assertEqual(creator.DEFAULTS["command_channel"], 0)
+        self.assertEqual(creator.command_channel_id(
+            {"settings": {"command_channel": 555}}), 555)
+        self.assertEqual(creator.command_channel_id({"settings": {}}), 0)
+        self.assertEqual(creator.command_channel_id(None), 0)
+
+    def test_needs_command_channel(self):
+        g = {"settings": {"command_channel": 555}}
+        plain = SimpleNamespace(id=7)
+        outside = SimpleNamespace(author=plain,
+                                  channel=SimpleNamespace(id=999, parent_id=None))
+        inside = SimpleNamespace(author=plain,
+                                 channel=SimpleNamespace(id=555, parent_id=None))
+        in_thread = SimpleNamespace(author=plain,
+                                    channel=SimpleNamespace(id=1, parent_id=555))
+        staff = SimpleNamespace(
+            id=1,
+            guild_permissions=SimpleNamespace(administrator=True,
+                                              manage_guild=False,
+                                              manage_messages=False))
+        staff_outside = SimpleNamespace(author=staff,
+                                        channel=SimpleNamespace(id=999, parent_id=None))
+        no_setting = SimpleNamespace(author=plain,
+                                     channel=SimpleNamespace(id=999, parent_id=None))
+        self.assertTrue(creator.needs_command_channel(outside, g))
+        self.assertFalse(creator.needs_command_channel(inside, g))
+        self.assertFalse(creator.needs_command_channel(in_thread, g))
+        self.assertFalse(creator.needs_command_channel(staff_outside, g))
+        self.assertFalse(creator.needs_command_channel(
+            no_setting, {"settings": {"command_channel": 0}}))
+
+    def test_panel_embed_and_view_buttons(self):
+        em = creator.panel_embed()
+        text = f"{em.title}\n{em.description}"
+        self.assertIn("Creator commands", text)
+        self.assertIn("Submit video", text)
+        self.assertIn(".creator progress", text)
+        view = creator.CreatorPanelView()
+        ids = {child.custom_id for child in view.children}
+        self.assertEqual(ids, {"creator:panel:tutorial", "creator:panel:link",
+                               "creator:panel:submit", "creator:panel:progress",
+                               "creator:panel:shop"})
+        self.assertTrue(view.timeout is None)
+
+
+class CommandChannelCommandTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._data = creator.DATA
+        creator.DATA = {"guilds": {}}
+        creator.gdata(4242)["settings"]["command_channel"] = 555
+
+    def tearDown(self):
+        creator.DATA = self._data
+
+    def _ctx(self, channel_id):
+        replies = []
+
+        async def reply(text=None, **kwargs):
+            replies.append((text, kwargs))
+
+        ctx = SimpleNamespace(
+            guild=SimpleNamespace(id=4242),
+            author=SimpleNamespace(id=7),
+            channel=SimpleNamespace(id=channel_id, parent_id=None),
+            reply=reply)
+        return ctx, replies
+
+    async def test_command_outside_channel_redirects(self):
+        ctx, replies = self._ctx(999)
+        await creator.cmd_creator(ctx, args="progress")
+        self.assertEqual(len(replies), 1)
+        self.assertIn("<#555>", replies[0][0])
+        self.assertIn("Creator commands live in", replies[0][0])
+
+    async def test_command_inside_channel_runs(self):
+        creator.gdata(4242)["creators"].pop("7", None)  # store may persist across tests
+        ctx, replies = self._ctx(555)
+        with mock.patch.object(creator, "save"):
+            await creator.cmd_creator(ctx, args="link")
+        self.assertIn("No channel linked yet", replies[-1][0])
+
+
 if __name__ == "__main__":
     unittest.main()
