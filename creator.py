@@ -23,7 +23,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 import aiohttp
 import discord
 
-BUILD = "2026-11-27.1"  # bump on every push; printed at startup
+BUILD = "2026-12-08.1"  # bump on every push; printed at startup
 
 bm = None
 _bot = None
@@ -358,6 +358,9 @@ def _names_match(a: str, b: str) -> bool:
     if na == nb:
         return True
     ta, tb = set(na.split()), set(nb.split())
+    # "Mock Creator" (display name) vs "mockcreator" (@handle) is the same channel.
+    if na.replace(" ", "") == nb.replace(" ", ""):
+        return True
     return len(ta & tb) >= 2 or (len(ta) == 1 and ta <= tb) or (len(tb) == 1 and tb <= ta)
 
 
@@ -373,22 +376,326 @@ def channel_handle(url: str) -> str:
     return parts[0].lstrip("@").lower()
 
 
+# ---------- channel linking (kept simple on purpose) ----------
+# Creators link ONCE PER PLATFORM, in whatever form is easiest:
+#   .creator link @YourHandle youtube        (bare handle + platform word)
+#   .creator link youtube.com/@YourHandle    (no https:// needed)
+#   .creator link https://www.youtube.com/@YourHandle
+#   .creator link https://www.tiktok.com/@you
+# Pasted a *video* link by mistake? We try to find its channel via oEmbed.
+
+LINKABLE_PLATFORMS = ("youtube", "tiktok", "twitch", "kick", "instagram", "x", "reddit")
+
+_PLATFORM_ALIASES = {
+    "yt": "youtube", "youtube": "youtube",
+    "tiktok": "tiktok", "tik tok": "tiktok",
+    "twitch": "twitch",
+    "kick": "kick",
+    "insta": "instagram", "instagram": "instagram",
+    "twitter": "x", "x": "x",
+    "reddit": "reddit",
+}
+
+_RESERVED_FIRST_SEGMENTS = {
+    "videos", "video", "clips", "clip", "p", "reel", "reels", "explore",
+    "watch", "shorts", "live", "embed", "status", "home", "search",
+    "comments", "gallery", "photo", "photos",
+}
+
+
+def canonical_platform(raw: str = "") -> str:
+    return _PLATFORM_ALIASES.get((raw or "").strip().lower(), "")
+
+
+def _link_error(message: str, **extra) -> dict:
+    out = {"ok": False, "error": message, "platform": "", "url": "", "handle": ""}
+    out.update(extra)
+    return out
+
+
+def _is_video_url(platform: str, url: str) -> bool:
+    try:
+        parts = [x for x in urlparse(url).path.split("/") if x]
+    except ValueError:
+        return False
+    low = [p.lower() for p in parts]
+    if platform == "youtube":
+        # /@handle, /channel/UC.., /user/.., /c/.. are channels, everything
+        # else with a video id (watch?v=, youtu.be/.., /shorts/..) is a video.
+        if low and low[0].startswith("@"):
+            return False
+        if low and low[0] in ("channel", "user", "c"):
+            return False
+        return bool(youtube_id(url))
+    if platform == "tiktok":
+        return "video" in low or "photo" in low
+    if platform == "twitch":
+        return bool(low) and low[0] in ("videos", "clip", "clips")
+    if platform == "kick":
+        return bool(low) and low[0] in ("videos", "clips", "clip")
+    if platform == "instagram":
+        return bool(low) and low[0] in ("p", "reel", "reels")
+    if platform == "x":
+        return len(low) >= 3 and low[1] == "status"
+    if platform == "reddit":
+        return "comments" in low
+    return False
+
+
+def _canonical_channel(platform: str, url: str) -> dict | None:
+    """Canonical channel URL for a link we already know is a channel page."""
+    try:
+        p = urlparse(url)
+    except ValueError:
+        return None
+    parts = [x for x in p.path.split("/") if x]
+    if not parts:
+        return None
+    first = parts[0]
+    if platform == "youtube":
+        if first.startswith("@") and len(first) > 1:
+            handle = first[1:]
+            return {"platform": platform, "handle": handle,
+                    "url": f"https://www.youtube.com/@{handle}"}
+        if first.lower() == "channel" and len(parts) > 1:
+            return {"platform": platform, "handle": parts[1],
+                    "url": f"https://www.youtube.com/channel/{parts[1]}"}
+        if first.lower() in ("user", "c") and len(parts) > 1:
+            return {"platform": platform, "handle": parts[1],
+                    "url": f"https://www.youtube.com/{first.lower()}/{parts[1]}"}
+        return None
+    if platform == "tiktok":
+        handle = first.lstrip("@")
+        if handle and first.lower() not in _RESERVED_FIRST_SEGMENTS:
+            return {"platform": platform, "handle": handle,
+                    "url": f"https://www.tiktok.com/@{handle}"}
+        return None
+    if platform == "reddit":
+        if first.lower() in ("user", "u") and len(parts) > 1:
+            return {"platform": platform, "handle": parts[1],
+                    "url": f"https://www.reddit.com/user/{parts[1]}"}
+        return None
+    # twitch / kick / instagram / x: the profile is just /<name>
+    name = first.lstrip("@")
+    host = {"twitch": "twitch.tv", "kick": "kick.com",
+            "instagram": "instagram.com", "x": "x.com"}.get(platform, "")
+    if host and name and name.lower() not in _RESERVED_FIRST_SEGMENTS:
+        return {"platform": platform, "handle": name, "url": f"https://{host}/{name}"}
+    return None
+
+
+def normalize_channel_url(raw: str, platform_hint: str = "") -> dict:
+    """Turn whatever a creator typed into a canonical channel link.
+
+    Returns {"ok", "platform", "url", "handle"} or {"ok": False, "error", ...}.
+    A pasted VIDEO link returns error="video_link" so the caller can try to
+    resolve the owning channel instead of storing the video as the channel.
+    """
+    text = (raw or "").strip().strip("<>[]")
+    if not text:
+        return _link_error("Nothing to link — send your channel, e.g. "
+                           "`.creator link @YourHandle youtube`.")
+    tokens = text.split()
+    hint = canonical_platform(platform_hint)
+    # ".creator link @name youtube" / ".creator link youtube @name"
+    if tokens:
+        first_p = canonical_platform(tokens[0].rstrip(":,"))
+        last_p = canonical_platform(tokens[-1].rstrip(":,"))
+        if len(tokens) > 1 and last_p and not tokens[-1].startswith("@"):
+            hint = hint or last_p
+            tokens = tokens[:-1]
+        elif len(tokens) > 1 and first_p:
+            hint = hint or first_p
+            tokens = tokens[1:]
+    candidate = " ".join(tokens).strip().strip("<>[]")
+    if not candidate:
+        return _link_error("Nothing to link — send your channel, e.g. "
+                           "`.creator link @YourHandle youtube`.")
+
+    looks_like_url = "://" in candidate or any(
+        d in candidate.lower() for doms in VIDEO_HOSTS.values() for d in doms)
+    if looks_like_url:
+        url = candidate if "://" in candidate else f"https://{candidate.lstrip('/')}"
+        url = url.split()[0].rstrip(".,;:!?)>]")
+        platform = platform_for(url) or hint
+        if not platform:
+            return _link_error("That doesn't look like a supported channel link. "
+                               "Try your channel page link, e.g. "
+                               "`https://youtube.com/@YourHandle` or "
+                               "`https://tiktok.com/@you`.")
+        if platform not in LINKABLE_PLATFORMS:
+            return _link_error(f"{platform_label(platform)} doesn't have channel pages "
+                               "to link — link the channel where you post instead "
+                               "(YouTube, TikTok, Twitch, Kick, Instagram, X or Reddit).")
+        if _is_video_url(platform, url):
+            return _link_error("video", platform=platform, url=url, is_video=True)
+        canon = _canonical_channel(platform, url)
+        if canon is None:
+            return _link_error("That looks like a page on the site, not a channel. "
+                               "Open your channel/profile page, copy that link, and try again "
+                               "— or use `@handle` + platform, e.g. "
+                               "`.creator link @YourHandle youtube`.")
+        return {"ok": True, "error": "", **canon}
+
+    # Bare handle: "@name", "name youtube" already handled, "youtube.com/@x"
+    # without scheme is caught above by the domain check.
+    handle = candidate.lstrip("@").strip().strip("/")
+    if not hint:
+        return _link_error("Which platform is that handle on? Add it at the end, e.g. "
+                           "`.creator link @YourHandle youtube` or "
+                           "`.creator link @you tiktok` (also: twitch, kick, "
+                           "instagram, x, reddit).")
+    if hint not in LINKABLE_PLATFORMS:
+        return _link_error(f"You can't link a {platform_label(hint)} channel — link where "
+                           "you post videos (YouTube, TikTok, Twitch, Kick, Instagram, X, Reddit).")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", handle or ""):
+        return _link_error("That handle doesn't look right. Paste your channel page link, "
+                           "or just the `@handle` — e.g. `.creator link @YourHandle youtube`.")
+    if hint in ("youtube", "tiktok"):
+        url = (f"https://www.youtube.com/@{handle}" if hint == "youtube"
+               else f"https://www.tiktok.com/@{handle}")
+    elif hint == "reddit":
+        url = f"https://www.reddit.com/user/{handle}"
+    else:
+        host = {"twitch": "twitch.tv", "kick": "kick.com",
+                "instagram": "instagram.com", "x": "x.com"}[hint]
+        url = f"https://{host}/{handle}"
+    return {"ok": True, "error": "", "platform": hint, "url": url, "handle": handle}
+
+
+async def resolve_channel_input(raw: str, platform_hint: str = "", session=None) -> dict:
+    """normalize_channel_url + rescue pasted video links via oEmbed author_url."""
+    norm = normalize_channel_url(raw, platform_hint)
+    if norm.get("ok") or not norm.get("is_video"):
+        return norm
+    url = norm.get("url") or ""
+    platform = norm.get("platform") or ""
+    endpoint = OEMBED.get(platform)
+    if not endpoint:
+        return norm
+    own = session is None
+    if own:
+        session = aiohttp.ClientSession()
+    try:
+        data = await _get_json(session, f"{endpoint}?format=json&url={quote(url, safe='')}")
+    finally:
+        if own:
+            await session.close()
+    author_url = str((data or {}).get("author_url") or "") if isinstance(data, dict) else ""
+    if author_url:
+        resolved = normalize_channel_url(author_url, platform)
+        if resolved.get("ok"):
+            resolved["resolved_from_video"] = True
+            return resolved
+    return norm
+
+
+def linked_channels(creator_doc: dict | None) -> dict:
+    """{platform: {"url", "handle"}} — merges the new per-platform map with
+    the legacy single `channel` field so old profiles keep working."""
+    doc = creator_doc or {}
+    out = {}
+    raw_map = doc.get("channels")
+    if isinstance(raw_map, dict):
+        for plat, entry in raw_map.items():
+            if isinstance(entry, dict) and entry.get("url"):
+                out[str(plat)] = {"url": str(entry["url"]),
+                                  "handle": str(entry.get("handle") or channel_handle(str(entry["url"])))}
+            elif isinstance(entry, str) and entry:
+                out[str(plat)] = {"url": entry, "handle": channel_handle(entry)}
+    legacy = str(doc.get("channel") or "")
+    if legacy:
+        plat = canonical_platform(str(doc.get("platform") or "")) or platform_for(legacy) or ""
+        if plat and plat not in out:
+            handle = str(doc.get("channel_name") or "") or channel_handle(legacy)
+            out[plat] = {"url": legacy, "handle": handle}
+    return out
+
+
+def link_channel(creator_doc: dict, normalized: dict) -> dict:
+    """Store a normalized link (per-platform map + legacy fields). Returns entry."""
+    channels = linked_channels(creator_doc)
+    plat = normalized["platform"]
+    entry = {"url": normalized["url"], "handle": normalized.get("handle", ""),
+             "linked_at": iso_now()}
+    channels[plat] = entry
+    creator_doc["channels"] = channels
+    creator_doc["channel"] = normalized["url"]
+    creator_doc["platform"] = plat
+    creator_doc["channel_name"] = normalized.get("handle", "")
+    creator_doc["linked_at"] = iso_now()
+    creator_doc["source"] = "discord"
+    return entry
+
+
+def unlink_channel(creator_doc: dict, platform: str = "") -> bool:
+    """Remove one platform's link (or all when platform is blank)."""
+    channels = linked_channels(creator_doc)
+    if not channels:
+        return False
+    plat = canonical_platform(platform)
+    if plat:
+        if plat not in channels:
+            return False
+        channels.pop(plat, None)
+    else:
+        channels = {}
+    creator_doc["channels"] = channels
+    if channels:
+        last = next(reversed(channels))
+        entry = channels[last]
+        creator_doc["channel"] = entry["url"]
+        creator_doc["channel_name"] = entry.get("handle", "")
+        creator_doc["platform"] = last
+    else:
+        creator_doc["channel"] = ""
+        creator_doc["channel_name"] = ""
+        creator_doc["platform"] = ""
+    return True
+
+
 def channel_match(video: dict, creator: dict | None) -> bool | None:
-    """Compare the video's channel with the creator's linked profile."""
+    """Compare the video's channel with the creator's linked profile(s).
+
+    The entry for the video's own platform decides first (exact @handle when
+    the site gave us an author_url); display-name matching is the fallback,
+    which also covers legacy profiles that only have `channel_name`.
+    """
     creator = creator or {}
-    linked_url = str(creator.get("channel") or "")
+    channels = linked_channels(creator)
     linked_name = str(creator.get("channel_name") or "")
     author = str(video.get("author") or "")
     author_url = str(video.get("author_url") or "")
     platform = str(video.get("platform") or "")
-    if author_url and linked_url and platform_for(linked_url) == platform:
-        a, b = channel_handle(author_url), channel_handle(linked_url)
-        if a and b:
-            return a == b
-    if linked_name and author:
-        return _names_match(author, linked_name)
-    if linked_url and author:
-        return _names_match(author, channel_handle(linked_url))
+
+    ordered_urls = []
+    if platform in channels:
+        ordered_urls.append(channels[platform]["url"])
+    legacy_url = str(creator.get("channel") or "")
+    if legacy_url and legacy_url not in ordered_urls:
+        ordered_urls.append(legacy_url)
+    for entry in channels.values():
+        if entry["url"] not in ordered_urls:
+            ordered_urls.append(entry["url"])
+
+    if author_url:
+        for url in ordered_urls:
+            if platform_for(url) == platform:
+                a, b = channel_handle(author_url), channel_handle(url)
+                if a and b:
+                    return a == b
+    if author:
+        for url in ordered_urls:
+            if platform_for(url) == platform and _names_match(author, channel_handle(url)):
+                return True
+        if linked_name and _names_match(author, linked_name):
+            return True
+        # Legacy behaviour: a same-platform link whose name/handle clearly
+        # differs is a mismatch; a link on another platform alone is not
+        # proof either way unless a name was stored.
+        if platform in channels or linked_name:
+            return False
+        return None
     return None
 
 
@@ -445,7 +752,9 @@ async def inspect_video(url: str, creator: dict | None, settings: dict,
                 result["author"] = str(result["channel_title_raw"])
             result["channel_match"] = channel_match(result, creator)
             if result["channel_match"] is None and settings.get("require_linked_channel", True):
-                result["reasons"].append("Creator has not linked their channel yet (`.creator link <url>`).")
+                result["reasons"].append(
+                    "Creator has not linked their channel yet — link it in one line, e.g. "
+                    "`.creator link @YourHandle youtube` (see `.creator tutorial`).")
 
         if result["duration_s"] is not None:
             limit = int(settings.get("min_seconds", 10))
@@ -745,13 +1054,20 @@ def progress_embed(guild, g: dict, member: discord.Member) -> discord.Embed:
             value=f"**{nxt['name']}** at {nxt['videos']} videos — **{remaining}** to go",
             inline=False)
 
-    # ---- Section 2: linked channel ----------------------------------------
-    channel = creator.get("channel")
-    em.add_field(
-        name="Linked channel",
-        value=(str(channel)[:200] if channel
-               else "Not set — use `.creator link <your channel url>`"),
-        inline=False)
+    # ---- Section 2: linked channel(s) -------------------------------------
+    channels = linked_channels(creator)
+    if channels:
+        clines = [f"✅ **{platform_label(p)}** — {e['url']}" for p, e in channels.items()]
+        clines.append("Change one: `.creator link @handle youtube` · "
+                      "Remove: `.creator unlink youtube` (or `.creator unlink` for all)")
+        linked_value = "\n".join(clines)
+    else:
+        linked_value = (
+            "❌ **Not linked yet** — videos can't auto-approve until you do.\n"
+            "Link once per platform, e.g. `.creator link @YourHandle youtube` "
+            "(a channel page link works too, `https://` optional).\n"
+            "Full walkthrough: `.creator tutorial`")
+    em.add_field(name="Linked channel", value=linked_value[:1024], inline=False)
 
     # ---- Section 3: monthly gold (its own section) ------------------------
     month_now = month_key()
@@ -775,6 +1091,76 @@ def progress_embed(guild, g: dict, member: discord.Member) -> discord.Embed:
         mlines.append(f"{done} — {m['label']} (+{m['bonus']} credits)")
     em.add_field(name="This week's missions", value="\n".join(mlines)[:1024], inline=False)
     return em
+
+
+def tutorial_embed(member=None) -> discord.Embed:
+    """Step-by-step creator guide. Staff can pin this with `.creator tutorialpanel`."""
+    steps = (
+        "**Step 1 — Link your channel (once per platform)**\n"
+        "Easiest: `.creator link @YourHandle youtube` — swap the platform word for "
+        "TikTok/Twitch/Kick/Instagram/X/Reddit, e.g. `.creator link @you tiktok`.\n"
+        "Pasting your channel page link works too (`youtube.com/@you` is fine, "
+        "`https://` optional). Linked a wrong one? `.creator unlink youtube`, then link again.\n\n"
+        "**Step 2 — Post your video**\n"
+        "Paste the video link in the submissions channel, **or** run "
+        "`.creator submit <video link>` anywhere. Keep it public — private/deleted "
+        "links can't be checked and go to staff review.\n\n"
+        "**Step 3 — Get paid in credits**\n"
+        "Approved videos land instantly (✅) or after a staff look (🕵️). Then:\n"
+        "• `.creator progress` — credits, tier, gold, this week's missions\n"
+        "• `.creator shop` — rewards · `.creator buy <1-3>` to spend\n"
+        "• `.creator withdrawgold` — turn gold into in-game gold\n"
+        "• `.creator leaderboard` — top creators this month\n\n"
+        "**Something went wrong?**\n"
+        "• *\"not linked\"* → do Step 1 for that platform.\n"
+        "• *\"channel does not match\"* → link the exact channel that posted the video "
+        "(`@handle` must match), then post it again.\n"
+        "• *\"did not resolve\"* → the link is private/deleted or copied wrong — make it "
+        "public, copy a fresh link, post again.\n"
+        "• *\"already submitted\"* → that video already counted once.\n"
+        "• *Medal/Kick/Instagram* always get a manual staff check.\n"
+        "Still stuck? Open a ticket (`.ticket`) and ask staff."
+    )
+    if bm is not None and getattr(bm, "ui", None) is not None:
+        em = bm.ui.embed("🎬 Creator tutorial — link, post, earn",
+                         "Three steps and you're earning credits. You only link once per platform.",
+                         "info", footer="Wigglesworth • creator rewards")
+    else:  # bare import (tests/tools) — same content, plain embed shell
+        em = discord.Embed(title="🎬 Creator tutorial — link, post, earn",
+                           description="Three steps and you're earning credits. "
+                                       "You only link once per platform.",
+                           color=discord.Color.blurple())
+    cut = steps.rfind("\n", 0, 1024)
+    cut = cut if cut > 200 else 1024
+    em.add_field(name="How it works", value=steps[:cut], inline=False)
+    if len(steps) > cut:
+        em.add_field(name="If something fails", value=steps[cut:cut + 1024], inline=False)
+    return em
+
+
+def _link_help_text(checks: dict, creator_doc: dict | None = None) -> str | None:
+    """Actionable fix-it text for link-related review reasons (else None)."""
+    reasons = " ".join(checks.get("reasons") or []).lower()
+    author_url = str(checks.get("author_url") or "")
+    match = checks.get("channel_match")
+    if match is False:
+        author = str(checks.get("author") or "that video")
+        fix = (f"`.creator link <channel url>`" if not author_url
+               else f"`.creator link {author_url}`")
+        return (f"That video is from **{author}**, which doesn't match your linked channel. "
+                f"Link the channel that posted it: {fix} — then post it again. "
+                "Wrong link saved? `.creator unlink youtube` first. See `.creator tutorial`.")
+    if match is None and ("not linked" in reasons or "has not linked" in reasons):
+        if author_url:
+            return (f"You haven't linked a channel yet. Link the one that posted this video: "
+                    f"`.creator link {author_url}` (paste it as-is) — then post it again.")
+        return ("You haven't linked a channel yet. Quickest fix: "
+                "`.creator link @YourHandle youtube` (swap in your platform, e.g. `tiktok`). "
+                "Full steps: `.creator tutorial`.")
+    if "did not resolve" in reasons:
+        return ("That link couldn't be opened — make sure the video is **public**, copy a fresh "
+                "link from the video page, and post it again.")
+    return None
 
 
 def submission_embed(guild, sub: dict, review: bool = True) -> discord.Embed:
@@ -1957,8 +2343,12 @@ async def process_submission(guild, author: discord.Member, url: str,
             await message.add_reaction("🕵️")
         except (discord.Forbidden, discord.HTTPException):
             pass
+        help_text = _link_help_text(checks, creator)
+        if help_text:
+            await _reply_temp(message, help_text, seconds=60)
     save()
-    return {"ok": True, "auto": False, "id": sid}
+    return {"ok": True, "auto": False, "id": sid,
+            "reasons": list(sub.get("reasons") or []), "checks": checks}
 
 
 # ---------- shop / redeeming ----------
@@ -2107,7 +2497,13 @@ async def sync_site(bot, force: bool = False) -> dict:
             g = gdata(guild.id)
             for app in apps:
                 channel = str(app.get("channel") or "").strip()
-                if not channel.startswith("http"):
+                if not channel:
+                    continue
+                # Accept bare handles / schemeless links saved on the site, not
+                # just full https URLs; resolve a pasted video link if needed.
+                resolved = await resolve_channel_input(
+                    channel, str(app.get("platform") or ""), session=session)
+                if not resolved.get("ok"):
                     continue
                 uid = re.sub(r"\D", "", str(app.get("discordId") or ""))
                 if not uid:
@@ -2115,13 +2511,11 @@ async def sync_site(bot, force: bool = False) -> dict:
                 if not uid:
                     continue
                 doc = g["creators"].setdefault(uid, {})
-                if doc.get("channel"):
-                    continue
-                doc["channel"] = channel[:400]
-                doc["channel_name"] = channel_handle(channel)
-                doc["linked_at"] = iso_now()
+                existing = linked_channels(doc).get(resolved["platform"])
+                if existing and existing.get("url") == resolved["url"]:
+                    continue  # already linked correctly — don't churn
+                link_channel(doc, resolved)
                 doc["source"] = "site"
-                doc["platform"] = str(app.get("platform") or "")
                 linked += 1
         save()
         _SYNCED = True
@@ -2150,9 +2544,12 @@ async def _lookup_member_id(guild, username: str) -> str:
 
 # ---------- command router ----------
 
-HELP = """**Creator commands**
+HELP = """**New here? Start with `.creator tutorial`** — link, post, earn in 3 steps.
+**Creator commands**
 `.creator progress` — your credits, tier, monthly gold, and weekly missions
-`.creator link <channel url>` — link the channel you post on
+`.creator link @handle youtube` — link your channel (once per platform; channel page links work too)
+`.creator unlink [platform]` — remove a saved link (or all of them)
+`.creator tutorial` — step-by-step guide with troubleshooting
 `.creator shop` — rewards and prices (Buy buttons work too)
 `.creator buy <1-3>` — spend credits on a reward (owner gets pinged)
 `.creator withdrawgold` — button + text box for the gold you want in-game
@@ -2181,6 +2578,7 @@ HELP = """**Creator commands**
 `.creator deliver <id>` — mark a purchase delivered
 `.creator refund <id>` — refund a purchase and return credits
 `.creator sync` — pull approved creator channels from the site
+`.creator tutorialpanel [#channel]` — post the creator tutorial embed
 `.creator submissions` — latest submissions
 `.creator approve <id>` — approve and award credits
 `.creator reject <id> [reason]` — reject a submission
@@ -2207,20 +2605,112 @@ async def cmd_creator(ctx, *, args: str = "") -> None:
         await ctx.reply(embed=progress_embed(ctx.guild, g, ctx.author), mention_author=False)
         return
 
-    if sub == "link":
-        if not rest:
-            await ctx.reply("Usage: `.creator link https://youtube.com/@yourchannel`", mention_author=False)
+    if sub in ("tutorial", "guide", "howto", "start"):
+        await ctx.reply(embed=tutorial_embed(ctx.author), mention_author=False)
+        return
+
+    if sub == "tutorialpanel":
+        if not is_staff(ctx.author):
+            await ctx.reply("Only staff can post the tutorial panel.", mention_author=False)
             return
-        url = extract_url(rest)
-        if not url or not url.startswith("http"):
-            await ctx.reply("Send a full channel URL.", mention_author=False)
+        target = ctx.channel
+        mention_ids = re.findall(r"<#(\d+)>", rest or "")
+        if mention_ids:
+            found_ch = ctx.guild.get_channel(int(mention_ids[0]))
+            if found_ch is not None:
+                target = found_ch
+        try:
+            em = tutorial_embed(ctx.author)
+            if hasattr(target, "send"):
+                await target.send(embed=em, mention_author=False)
+            else:  # pragma: no cover - exotic channels
+                await ctx.reply(embed=em, mention_author=False)
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            await ctx.reply(f"I couldn't post the tutorial there: {exc}", mention_author=False)
+            return
+        await ctx.reply("Creator tutorial posted.", mention_author=False)
+        return
+
+    if sub == "unlink":
+        creator = g["creators"].get(str(ctx.author.id), {})
+        channels = linked_channels(creator)
+        if not channels:
+            await ctx.reply("You don't have a channel linked yet. "
+                            "Run `.creator tutorial` and we'll fix that in 30 seconds.",
+                            mention_author=False)
+            return
+        plat_arg = rest.split()[0] if rest.split() else ""
+        plat = canonical_platform(plat_arg)
+        if plat_arg and not plat:
+            await ctx.reply(f"Unknown platform `{plat_arg}`. Linked platforms: "
+                            + ", ".join(platform_label(p) for p in channels) + ".",
+                            mention_author=False)
+            return
+        if plat and plat not in channels:
+            await ctx.reply(f"You don't have a **{platform_label(plat)}** channel linked. "
+                            "Linked: " + ", ".join(platform_label(p) for p in channels) + ".",
+                            mention_author=False)
+            return
+        doc = g["creators"].setdefault(str(ctx.author.id), {})
+        unlink_channel(doc, plat)
+        save()
+        remaining = linked_channels(doc)
+        if plat:
+            msg = f"Removed your **{platform_label(plat)}** link."
+        else:
+            msg = "Removed all your linked channels."
+        if remaining:
+            msg += (" Still linked: " + ", ".join(platform_label(p) for p in remaining) + ".")
+        else:
+            msg += " Link again any time with `.creator link @handle youtube`."
+        await ctx.reply(msg, mention_author=False)
+        return
+
+    if sub == "link":
+        creator_doc = g["creators"].get(str(ctx.author.id), {})
+        if not rest:
+            current = linked_channels(creator_doc)
+            if current:
+                lines = ["**Your linked channels:**"]
+                lines += [f"✅ **{platform_label(p)}** — {e['url']}" for p, e in current.items()]
+                lines.append("Change one by linking again, e.g. `.creator link @handle youtube`. "
+                             "Remove one with `.creator unlink youtube` (all: `.creator unlink`).")
+            else:
+                lines = [
+                    "**No channel linked yet.** Easiest way — handle + platform:",
+                    "`.creator link @YourHandle youtube` (TikTok/Twitch/Kick/Instagram/X/Reddit work too)",
+                    "Or paste your channel page link — `youtube.com/@you` is fine, `https://` optional.",
+                    "Step-by-step: `.creator tutorial`",
+                ]
+            await ctx.reply("\n".join(lines), mention_author=False)
+            return
+        resolved = await resolve_channel_input(rest)
+        if not resolved.get("ok"):
+            if resolved.get("is_video"):
+                await ctx.reply(
+                    "That looks like a **video** link, not a channel — I couldn't find its channel "
+                    "automatically. Open your channel page (tap your channel name on the video), "
+                    "copy that link, or just use your `@handle`: "
+                    "`.creator link @YourHandle youtube`. See `.creator tutorial`.",
+                    mention_author=False)
+            else:
+                await ctx.reply(
+                    f"I couldn't use that link. {resolved.get('error')}\n"
+                    "Examples: `.creator link @YourHandle youtube` · "
+                    "`.creator link @you tiktok` · `.creator link youtube.com/@you`",
+                    mention_author=False)
             return
         creator = g["creators"].setdefault(str(ctx.author.id), {})
-        creator["channel"] = url[:400]
-        creator["linked_at"] = iso_now()
-        creator["channel_name"] = ""
+        entry = link_channel(creator, resolved)
         save()
-        await ctx.reply(f"Linked <{url}> to your creator profile.", mention_author=False)
+        plat_label = platform_label(resolved["platform"])
+        handle_txt = f" (`@{entry['handle']}`)" if entry.get("handle") else ""
+        via = " Found the channel from that video link for you." if resolved.get("resolved_from_video") else ""
+        await ctx.reply(
+            f"✅ Linked your **{plat_label}** channel{handle_txt}: {entry['url']}{via}\n"
+            "Now post a video in the submissions channel, or run `.creator submit <video link>`. "
+            "Check credits any time with `.creator progress`.",
+            mention_author=False)
         return
 
     if sub == "submit":
@@ -2238,7 +2728,15 @@ async def cmd_creator(ctx, *, args: str = "") -> None:
             await ctx.reply(f"Approved automatically ✅ `{res['id']}` — "
                             f"+{fmt_int(res.get('credits'))} credits.", mention_author=False)
         else:
-            await ctx.reply(f"Sent to staff review 🕵️ `{res['id']}`", mention_author=False)
+            help_text = _link_help_text(res.get("checks") or {},
+                                        g["creators"].get(str(ctx.author.id), {}))
+            msg = f"Sent to staff review 🕵️ `{res['id']}`"
+            reasons = res.get("reasons") or []
+            if reasons:
+                msg += "\nWhy: " + " ".join(f"• {r}" for r in reasons)
+            if help_text:
+                msg += f"\n**Fix:** {help_text}"
+            await ctx.reply(msg, mention_author=False)
         return
 
     if sub == "shop":

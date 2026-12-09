@@ -317,5 +317,142 @@ class EligibilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("auto-verified" in r for r in res["reasons"]))
 
 
+class ChannelLinkTests(unittest.TestCase):
+    def test_bare_handle_with_platform_word(self):
+        res = creator.normalize_channel_url("@MyChannel youtube")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["platform"], "youtube")
+        self.assertEqual(res["url"], "https://www.youtube.com/@MyChannel")
+        res = creator.normalize_channel_url("@you", platform_hint="tiktok")
+        self.assertEqual(res["url"], "https://www.tiktok.com/@you")
+        res = creator.normalize_channel_url("somechannel twitch")
+        self.assertEqual(res["url"], "https://twitch.tv/somechannel")
+
+    def test_schemeless_and_full_urls(self):
+        res = creator.normalize_channel_url("youtube.com/@MyChannel")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["url"], "https://www.youtube.com/@MyChannel")
+        res = creator.normalize_channel_url("https://www.tiktok.com/@you?lang=en")
+        self.assertEqual(res["url"], "https://www.tiktok.com/@you")
+        res = creator.normalize_channel_url("www.youtube.com/channel/UC123abc")
+        self.assertEqual(res["url"], "https://www.youtube.com/channel/UC123abc")
+
+    def test_video_link_is_not_a_channel(self):
+        res = creator.normalize_channel_url("https://www.youtube.com/watch?v=abc123")
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("is_video"))
+        res = creator.normalize_channel_url("https://www.tiktok.com/@you/video/12345")
+        self.assertTrue(res.get("is_video"))
+
+    def test_ambiguous_handle_asks_for_platform(self):
+        res = creator.normalize_channel_url("@someone")
+        self.assertFalse(res["ok"])
+        self.assertIn("platform", res["error"].lower())
+        res = creator.normalize_channel_url("https://www.youtube.com/")
+        self.assertFalse(res["ok"])
+
+    def test_multi_platform_storage_and_unlink(self):
+        doc = {}
+        creator.link_channel(doc, creator.normalize_channel_url("@MyChannel youtube"))
+        creator.link_channel(doc, creator.normalize_channel_url("https://tiktok.com/@me"))
+        channels = creator.linked_channels(doc)
+        self.assertEqual(set(channels), {"youtube", "tiktok"})
+        # legacy fields track the latest link for old code/tests
+        self.assertEqual(doc["channel"], "https://www.tiktok.com/@me")
+        self.assertEqual(doc["platform"], "tiktok")
+        self.assertTrue(creator.unlink_channel(doc, "youtube"))
+        self.assertEqual(set(creator.linked_channels(doc)), {"tiktok"})
+        self.assertTrue(creator.unlink_channel(doc))
+        self.assertEqual(creator.linked_channels(doc), {})
+        self.assertEqual(doc["channel"], "")
+
+    def test_legacy_doc_backfills_into_channels(self):
+        doc = {"channel": "https://youtube.com/@mockcreator", "channel_name": "Mock Creator"}
+        channels = creator.linked_channels(doc)
+        self.assertEqual(channels["youtube"]["url"], "https://youtube.com/@mockcreator")
+
+    def test_match_uses_video_platform_entry(self):
+        doc = {}
+        creator.link_channel(doc, creator.normalize_channel_url("@MyChannel youtube"))
+        creator.link_channel(doc, creator.normalize_channel_url("@me tiktok"))
+        self.assertTrue(creator.channel_match(
+            {"platform": "tiktok", "author": "Me",
+             "author_url": "https://www.tiktok.com/@me"}, doc))
+        self.assertTrue(creator.channel_match(
+            {"platform": "youtube", "author": "MyChannel",
+             "author_url": "https://www.youtube.com/@MyChannel"}, doc))
+        self.assertFalse(creator.channel_match(
+            {"platform": "tiktok", "author": "Other",
+             "author_url": "https://www.tiktok.com/@other"}, doc))
+
+    def test_display_name_vs_handle_compact_match(self):
+        self.assertTrue(creator._names_match("Mock Creator", "mockcreator"))
+
+    def test_tutorial_embed_mentions_key_steps(self):
+        em = creator.tutorial_embed()
+        text = (em.description or "") + " " + " ".join(
+            f"{f.name} {f.value}" for f in em.fields)
+        self.assertIn(".creator link @YourHandle youtube", text)
+        self.assertIn(".creator submit", text)
+        self.assertIn("unlink", text)
+        self.assertIn(".creator progress", text)
+
+
+class ChannelLinkCommandTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._data = creator.DATA
+        creator.DATA = {"guilds": {}}
+
+    def tearDown(self):
+        creator.DATA = self._data
+
+    def _ctx(self):
+        replies = []
+
+        async def reply(text=None, **kwargs):
+            replies.append((text, kwargs))
+
+        ctx = SimpleNamespace(
+            guild=SimpleNamespace(id=4242),
+            author=SimpleNamespace(id=7),
+            reply=reply)
+        return ctx, replies
+
+    async def test_link_bare_handle_then_second_platform_then_unlink(self):
+        ctx, replies = self._ctx()
+        with mock.patch.object(creator, "save"):
+            await creator.cmd_creator(ctx, args="link @MyChannel youtube")
+            doc = creator.gdata(4242)["creators"]["7"]
+            self.assertEqual(doc["channels"]["youtube"]["url"],
+                             "https://www.youtube.com/@MyChannel")
+            self.assertIn("Linked your **YouTube**", replies[-1][0])
+
+            await creator.cmd_creator(ctx, args="link tiktok.com/@me")
+            self.assertEqual(set(doc["channels"]), {"youtube", "tiktok"})
+
+            await creator.cmd_creator(ctx, args="unlink youtube")
+            self.assertEqual(set(creator.linked_channels(doc)), {"tiktok"})
+            self.assertEqual(doc["channel"], "https://www.tiktok.com/@me")
+
+    async def test_link_no_args_and_video_rescue(self):
+        creator.gdata(4242)["creators"].pop("7", None)  # store may persist across tests
+        ctx, replies = self._ctx()
+        with mock.patch.object(creator, "save"):
+            await creator.cmd_creator(ctx, args="link")
+            self.assertIn("No channel linked yet", replies[-1][0])
+
+        async def fake_get(session, target):
+            return {"author_url": "https://www.youtube.com/@Rescued",
+                    "author_name": "Rescued"}
+
+        with mock.patch.object(creator, "_get_json", fake_get), \
+                mock.patch.object(creator, "save"):
+            await creator.cmd_creator(
+                ctx, args="link https://www.youtube.com/watch?v=abc123")
+            doc = creator.gdata(4242)["creators"]["7"]
+            self.assertEqual(doc["channels"]["youtube"]["url"],
+                             "https://www.youtube.com/@Rescued")
+
+
 if __name__ == "__main__":
     unittest.main()

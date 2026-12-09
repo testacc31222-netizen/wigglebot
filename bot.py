@@ -4437,6 +4437,105 @@ def _find_ticket(guild_id: int, channel_id: int):
     return None
 
 
+def _ticket_members(guild) -> list:
+    members = getattr(guild, "members", None) or []
+    if isinstance(members, dict):
+        return list(members.values())
+    return list(members)
+
+
+def _ticket_priority_ids(guild, opener=None) -> set:
+    """People who must ALWAYS see a ticket: opener, server owner, bot
+    owners, and admins. Private threads are invite-only, so anyone missing
+    from this list (and the staff-role tail) simply cannot see the ticket."""
+    ids = set()
+    if opener is not None and getattr(opener, "id", None):
+        ids.add(opener.id)
+    owner_id = getattr(guild, "owner_id", None)
+    if owner_id:
+        ids.add(int(owner_id))
+    ids.update(int(x) for x in OWNER_IDS)
+    for m in _ticket_members(guild):
+        mid = getattr(m, "id", None)
+        if not mid or getattr(m, "bot", False):
+            continue
+        try:
+            perms = m.guild_permissions
+            if perms.administrator or perms.manage_guild:
+                ids.add(mid)
+        except Exception:
+            pass
+    bot_id = getattr(getattr(bot, "user", None), "id", 0)
+    if bot_id:
+        ids.discard(bot_id)
+    return ids
+
+
+def _ticket_invitees(guild, cfg: dict, opener, staff_role=None, staff_limit: int = 50) -> list:
+    """Ordered, de-duped invite list: opener → owner → bot owners → admins
+    → staff-role members (capped). Priority people are added even when the
+    staff role is huge — the old code only invited `role.members[:50]`, so
+    an owner/admin outside that role never saw the ticket at all."""
+    seen = set()
+    out = []
+
+    def _add(member) -> bool:
+        mid = getattr(member, "id", None)
+        if not mid or mid in seen or getattr(member, "bot", False):
+            return False
+        if mid == getattr(getattr(bot, "user", None), "id", 0):
+            return False
+        seen.add(mid)
+        out.append(member)
+        return True
+
+    _add(opener)
+    owner_id = getattr(guild, "owner_id", None)
+    get_member = getattr(guild, "get_member", None)
+    if owner_id and callable(get_member):
+        try:
+            _add(get_member(owner_id))
+        except Exception:
+            pass
+    owner_attr = getattr(guild, "owner", None)
+    if owner_attr is not None and getattr(owner_attr, "id", None) == owner_id:
+        _add(owner_attr)
+    members = _ticket_members(guild)
+    for m in members:
+        if getattr(m, "id", None) in OWNER_IDS:
+            _add(m)
+    for m in members:
+        try:
+            perms = m.guild_permissions
+            if perms.administrator or perms.manage_guild:
+                _add(m)
+        except Exception:
+            pass
+    role = staff_role
+    if role is None:
+        get_role = getattr(guild, "get_role", None)
+        if callable(get_role):
+            try:
+                role = get_role(cfg.get("ticket_staff_role_id") or 0)
+            except Exception:
+                role = None
+    staff_members = list(getattr(role, "members", None) or []) if role is not None else []
+    if not staff_members and role is not None:
+        rid = getattr(role, "id", None)
+        staff_members = [m for m in members
+                         if any(getattr(r, "id", None) == rid
+                                for r in (getattr(m, "roles", None) or []))]
+    added_staff = 0
+    for m in staff_members:
+        if getattr(m, "id", None) in seen:
+            continue
+        if added_staff >= staff_limit:
+            break
+        if _add(m):
+            added_staff += 1
+    return out
+
+
 async def _ticket_create(guild, user, subject: str, fallback_channel=None):
     cfg = get_config(guild.id)
     if not cfg.get("ticket_enabled", True):
@@ -4458,6 +4557,7 @@ async def _ticket_create(guild, user, subject: str, fallback_channel=None):
         thread = await ch.create_thread(
             name=f"ticket-{num:04d}-{safe}",
             type=discord.ChannelType.private_thread,
+            auto_archive_duration=10080,
             reason=f"Ticket #{num:04d} opened by {user}",
         )
     except (discord.Forbidden, discord.HTTPException) as exc:
@@ -4468,16 +4568,17 @@ async def _ticket_create(guild, user, subject: str, fallback_channel=None):
     except (discord.Forbidden, discord.HTTPException):
         pass
     role = guild.get_role(cfg.get("ticket_staff_role_id") or 0)
-    if role is not None:
-        added = 0
-        for m in list(role.members)[:50]:
-            if getattr(m, "id", 0) in (getattr(user, "id", 0), getattr(bot.user, "id", 0)):
-                continue
-            try:
-                await thread.add_user(m)
-                added += 1
-            except (discord.Forbidden, discord.HTTPException):
-                pass
+    invitees = _ticket_invitees(guild, cfg, user, role)
+    priority_ids = _ticket_priority_ids(guild, user)
+    failed = []
+    for m in invitees:
+        if getattr(m, "id", 0) == getattr(user, "id", 0):
+            continue  # opener already added above
+        try:
+            await thread.add_user(m)
+        except (discord.Forbidden, discord.HTTPException):
+            failed.append(m)
+    failed_priority = [m for m in failed if getattr(m, "id", None) in priority_ids]
     store["tickets"][f"{num:04d}"] = {
         "channel_id": thread.id, "owner_id": user.id, "subject": subject,
         "status": "open", "created": time.time(), "closed": None, "closer": None,
@@ -4493,6 +4594,16 @@ async def _ticket_create(guild, user, subject: str, fallback_channel=None):
         await thread.send(embed=em, allowed_mentions=discord.AllowedMentions(users=True))
     except (discord.Forbidden, discord.HTTPException):
         pass
+    if failed_priority:
+        names = ", ".join(str(m) for m in failed_priority)
+        try:
+            await thread.send(
+                f"⚠️ I couldn't add {names} to this ticket, so they can't see it yet. "
+                f"A staff member can fix that with `{PREFIX}ticketadd @user` inside this thread.",
+                allowed_mentions=discord.AllowedMentions.none())
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+        await send_log(guild, f"Ticket #{num:04d}: failed to add priority staff ({names}) to the thread")
     track(guild.id, "ticket", action="open", number=num)
     await send_log(guild, f"Ticket #{num:04d} opened by {user} (`{user.id}`): {subject}")
     return thread, None
@@ -4649,6 +4760,50 @@ async def cmd_ticketadd(ctx: commands.Context, member: discord.Member | None = N
         await ctx.send(embed=ui.ok(f"Added {member.mention} to this ticket.", "Ticket"))
     except (discord.Forbidden, discord.HTTPException) as exc:
         await ctx.send(embed=ui.err(f"Couldn't add them: {exc}"))
+
+
+@bot.command(name="ticketjoin")
+async def cmd_ticketjoin(ctx: commands.Context, number: str = "") -> None:
+    """Add yourself to a ticket thread (staff/owner). Usage: .ticketjoin [number]"""
+    cfg = get_config(ctx.guild.id)
+    if not _ticket_is_staff(ctx.author, cfg):
+        await ctx.send(embed=ui.err("Only staff can join tickets this way."))
+        return
+    store = _ticket_store(ctx.guild.id)
+    tickets = store["tickets"]
+    key = ""
+    digits = "".join(c for c in (number or "") if c.isdigit())
+    if digits:
+        key = f"{int(digits):04d}"
+        rec = tickets.get(key)
+        if rec is None:
+            await ctx.send(embed=ui.err(f"No ticket #{key} found."))
+            return
+    else:
+        open_keys = [n for n, r in tickets.items() if r.get("status") == "open"]
+        if not open_keys:
+            await ctx.send(embed=ui.info("No open tickets to join.", "Tickets"))
+            return
+        key = max(open_keys)
+        rec = tickets[key]
+    if rec.get("status") == "closed":
+        await ctx.send(embed=ui.err(f"Ticket #{key} is already closed."))
+        return
+    ch = ctx.guild.get_channel(rec.get("channel_id") or 0)
+    if ch is None:
+        try:
+            ch = await ctx.guild.fetch_channel(rec.get("channel_id") or 0)
+        except (discord.Forbidden, discord.HTTPException, ValueError):
+            ch = None
+    if ch is None:
+        await ctx.send(embed=ui.err(f"I couldn't find ticket #{key}'s thread — it may have been deleted."))
+        return
+    try:
+        await ch.add_user(ctx.author)
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        await ctx.send(embed=ui.err(f"Couldn't add you to ticket #{key}: {exc}"))
+        return
+    await ctx.send(embed=ui.ok(f"You're in ticket #{key}: {ch.mention}", "Ticket"))
 
 
 @bot.command(name="raidconfig")
@@ -6417,9 +6572,10 @@ async def cmd_help(ctx: commands.Context) -> None:
                         "`.giveaway list` · `.giveaway info <id>` · `.raidstatus`"),
                  inline=False)
     em.add_field(name="🎬 Creators",
-                 value=("`.creator progress` — credits, tier, weekly missions\n"
+                 value=("`.creator tutorial` — link, post, earn (start here)\n"
+                         "`.creator progress` — credits, tier, weekly missions\n"
                         "`.creator shop` · `.creator redeem <item>` · `.creator leaderboard`\n"
-                        "`.creator link <channel url>` · `.creator submit <video link>`"),
+                        "`.creator link @handle youtube` · `.creator submit <video link>`"),
                  inline=False)
     await ctx.send(embed=em, allowed_mentions=discord.AllowedMentions.none())
 
@@ -6458,8 +6614,8 @@ async def cmd_help2(ctx: commands.Context) -> None:
                         "`.raidmode` · `.raidconfig` · `.whitelist` · `.temprole` · `.poll end`"),
                  inline=False)
     em.add_field(name="🎬 Creators (open + staff)",
-                 value=("`.creator progress|shop|redeem|leaderboard|link|submit`\n"
-                        "`staff:` `.creator submitchannel|reviewchannel|approvedchannel` · "
+                 value=("`.creator tutorial|progress|shop|redeem|leaderboard|link|unlink|submit`\n"
+                         "`staff:` `.creator tutorialpanel` · `.creator submitchannel|reviewchannel|approvedchannel` · "
                         "`.creator setrole` · `.creator sync` · `.creator submissions` · "
                         "`.creator approve|reject <id>` · `.creator grant @user <credits>`"),
                  inline=False)
