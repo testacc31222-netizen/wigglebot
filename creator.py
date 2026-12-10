@@ -24,7 +24,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 import aiohttp
 import discord
 
-BUILD = "2026-12-09.2"  # bump on every push; printed at startup
+BUILD = "2026-12-09.3"  # bump on every push; printed at startup
 
 bm = None
 _bot = None
@@ -3044,18 +3044,26 @@ async def redeem(guild, member: discord.Member, key: str, recipient=None,
             return {"ok": False, "error": err}
     if item["id"] == "reroll":
         return await _redeem_reroll(guild, g, member, item, rng=rng)
-    if item["id"] == "doublecredit" and active_double_credit(g, member.id):
-        return {"ok": False, "error": "You already have an active 2× Credits Voucher. "
-                                       "It applies to your next approved video first."}
+    # Purchases may stack while staff delivery is pending — creators must never
+    # be locked out of the shop just because an earlier order is undelivered.
+    # The 2× voucher is the one exception: only one pending/active at a time,
+    # since a second could never be activated while the first is in play.
+    if item["id"] == "doublecredit":
+        if active_double_credit(g, member.id):
+            return {"ok": False, "error": "You already have an active 2× Credits Voucher. "
+                                           "It applies to your next approved video first."}
+        for existing in g["redemptions"].values():
+            if (str(existing.get("user_id")) == str(member.id)
+                    and existing.get("item") == "doublecredit"
+                    and existing.get("status") == "requested"):
+                return {"ok": False,
+                        "error": "You already have a 2× Credits Voucher waiting to "
+                                 f"be activated (`{existing.get('id')}`). Staff activate "
+                                 "it, then it doubles your next approved video."}
     bal = credits(g, member.id)
     if bal < item["price"]:
         return {"ok": False, "error": f"Not enough credits ({fmt_int(bal)}/{item['price']}). "
                                       "Post another video or buy a cheaper reward."}
-    for red in g["redemptions"].values():
-        if (str(red.get("user_id")) == str(member.id)
-                and red.get("item") == item["id"] and red.get("status") == "requested"):
-            return {"ok": False, "error": "You already have that reward pending. "
-                                          "Staff will deliver it soon."}
     rid = "RD-" + uuid.uuid4().hex[:6].upper()
     remaining = add_credits(g, member.id, -item["price"],
                             f"buy {item['name']} ({rid})")

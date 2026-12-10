@@ -540,6 +540,31 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sub2["credits"], 50)  # voucher consumed; no new mission bonus
         self.assertNotIn("double_credit_bonus", sub2)
 
+    async def test_purchases_can_stack_while_delivery_is_pending(self):
+        """Regression: an undelivered order must not lock a creator out of buying."""
+        g = creator.gdata(self.guild.id)
+        creator.add_credits(g, self.member.id, 3000, "test grant")
+        creator.save()
+        first = await creator.redeem(self.guild, self.member, "wheel")
+        self.assertTrue(first["ok"], first)
+        second = await creator.redeem(self.guild, self.member, "wheel")
+        self.assertTrue(second["ok"], second)
+        cash1 = await creator.redeem(self.guild, self.member, "cash")
+        cash2 = await creator.redeem(self.guild, self.member, "cash")
+        self.assertTrue(cash1["ok"], cash1)
+        self.assertTrue(cash2["ok"], cash2)
+        g = creator.gdata(self.guild.id)
+        queued = [r for r in g["redemptions"].values()
+                  if r.get("status") == "requested"]
+        self.assertEqual(len(queued), 4)
+        self.assertEqual(creator.credits(g, self.member.id), 3000 - 400 * 2 - 250 * 2)
+        # The voucher is the exception: one pending/active at a time.
+        v1 = await creator.redeem(self.guild, self.member, "doublecredit")
+        self.assertTrue(v1["ok"], v1)
+        v2 = await creator.redeem(self.guild, self.member, "doublecredit")
+        self.assertFalse(v2["ok"])
+        self.assertIn("waiting to be activated", v2["error"])
+
     async def test_duplicate_submission_is_rejected(self):
         async def fake_inspect(url, creator_doc, settings, session=None):
             return self.checks("approve")
