@@ -24,7 +24,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 import aiohttp
 import discord
 
-BUILD = "2026-12-09.8"  # bump on every push; printed at startup
+BUILD = "2026-12-09.9"  # bump on every push; printed at startup
 
 bm = None
 _bot = None
@@ -103,6 +103,9 @@ COSMETIC_DELIVERY_SECONDS = 12 * 60 * 60
 # promised within this window; orders show the due time and flag overdue ones.
 DELIVERY_SECONDS = COSMETIC_DELIVERY_SECONDS
 DELIVERY_ITEMS = {"wheel", "gift", "gold", "doublecredit"}
+# Mystery-box items announce ONLY in the channel the purchase was made in
+# (the creator commands channel) — never in wiggle-vids / the showcase channel.
+MYSTERY_ITEMS = {"wheel", "gift", "reroll"}
 
 TIERS = [
     {"id": "creator", "name": "Creator", "videos": 0, "multiplier": 1.0,
@@ -2380,7 +2383,9 @@ class ShopBuyView(discord.ui.View):
             await interaction.response.send_message(
                 "This can only be used by server members.", ephemeral=True)
             return
-        res = await redeem(interaction.guild, member, key, recipient=recipient)
+        res = await redeem(interaction.guild, member, key, recipient=recipient,
+                           channel_id=getattr(getattr(interaction, "channel", None),
+                                              "id", None))
         if not res.get("ok"):
             await interaction.response.send_message(
                 res.get("error") or "Could not buy that reward.", ephemeral=True)
@@ -3032,17 +3037,48 @@ async def _public_announce_channel(guild):
     return None
 
 
+def _channel_id_or_none(channel_id) -> int | None:
+    """Normalize a channel object or raw id to an int id (or None)."""
+    if channel_id is None:
+        return None
+    try:
+        return int(getattr(channel_id, "id", channel_id))
+    except (TypeError, ValueError):
+        return None
+
+
+async def _announce_target_channel(guild, red: dict):
+    """Where a purchase/delivery announcement belongs.
+
+    Mystery-box items (wheel/gift/reroll) announce ONLY in the channel the
+    purchase was made in (the creator commands channel) — recorded as
+    ``purchase_channel_id`` at buy time — so reveals never land in
+    wiggle-vids or the showcase channel. If that channel is gone, post
+    nowhere rather than falling back to wiggle-vids. Orders from before
+    this was recorded (and all other rewards) use the public showcase
+    channel, falling back to the submissions channel.
+    """
+    if red.get("item") in MYSTERY_ITEMS:
+        pcid = red.get("purchase_channel_id")
+        if pcid:
+            try:
+                return guild.get_channel(int(pcid))
+            except (TypeError, ValueError, AttributeError):
+                return None
+    return await _public_announce_channel(guild)
+
+
 async def announce_purchase_publicly(guild, red: dict, balance=None,
                                      exclude_channel_id=None) -> bool:
-    """Post the purchase announcement where EVERYONE can see it.
+    """Post the purchase announcement publicly.
 
-    Sends to the approved/showcase channel (public) when one is set, else
-    the submissions channel, so the reveal isn't limited to whoever happens
-    to be in the channel the command or button was used in. Returns True
-    when posted. Skips when that channel is the channel the purchase
-    already replied in (no duplicates).
+    Mystery-box items go only to the channel they were bought in; other
+    rewards go to the approved/showcase channel (public) when one is set,
+    else the submissions channel. Returns True when posted. Skips when
+    that channel is the channel the purchase already replied in (no
+    duplicates).
     """
-    ch = await _public_announce_channel(guild)
+    ch = await _announce_target_channel(guild, red)
     if ch is None:
         return False
     if exclude_channel_id and getattr(ch, "id", None) == exclude_channel_id:
@@ -3086,8 +3122,9 @@ def public_delivery_text(red: dict) -> str:
 
 async def announce_delivery_publicly(guild, red: dict,
                                      exclude_channel_id=None) -> bool:
-    """Post the delivery announcement in the public creator channel."""
-    ch = await _public_announce_channel(guild)
+    """Post the delivery announcement publicly (mystery items: only in
+    the channel the drop was bought in — see `_announce_target_channel`)."""
+    ch = await _announce_target_channel(guild, red)
     if ch is None:
         return False
     if exclude_channel_id and getattr(ch, "id", None) == exclude_channel_id:
@@ -3170,7 +3207,8 @@ async def _try_update_reroll_card(guild, g: dict, target: dict, old: str, new: s
         pass
 
 
-async def _redeem_reroll(guild, g: dict, member, item: dict, rng=None) -> dict:
+async def _redeem_reroll(guild, g: dict, member, item: dict, rng=None,
+                         channel_id=None) -> dict:
     targets = [r for r in g["redemptions"].values()
                if r.get("item") in ("wheel", "gift")
                and r.get("status") == "requested"
@@ -3217,6 +3255,7 @@ async def _redeem_reroll(guild, g: dict, member, item: dict, rng=None) -> dict:
            "created_at": now, "created_at_iso": iso_now(),
            "beneficiary_id": str(member.id), "target_order_id": target.get("id"),
            "old_cosmetic": old, "cosmetic": new, "wheel_prize": new,
+           "purchase_channel_id": _channel_id_or_none(channel_id),
            "cosmetic_due_at": fresh_due, "delivery_due_at": fresh_due}
     g["redemptions"][rid] = red
     extra = _staff_extra(red)
@@ -3245,7 +3284,7 @@ async def _redeem_reroll(guild, g: dict, member, item: dict, rng=None) -> dict:
 
 
 async def redeem(guild, member: discord.Member, key: str, recipient=None,
-                 rng=None) -> dict:
+                 rng=None, channel_id=None) -> dict:
     g = gdata(guild.id)
     item = find_item(key)
     if not item:
@@ -3256,7 +3295,8 @@ async def redeem(guild, member: discord.Member, key: str, recipient=None,
         if err:
             return {"ok": False, "error": err}
     if item["id"] == "reroll":
-        return await _redeem_reroll(guild, g, member, item, rng=rng)
+        return await _redeem_reroll(guild, g, member, item, rng=rng,
+                                     channel_id=channel_id)
     # One pending order per reward per creator: credits leave the balance
     # instantly, so stacking undelivered orders would lock up a creator's
     # credits before staff can deliver. Once it's delivered, they can buy
@@ -3290,6 +3330,7 @@ async def redeem(guild, member: discord.Member, key: str, recipient=None,
     red = {"id": rid, "user_id": str(member.id), "item": item["id"],
            "name": item["name"], "price": item["price"], "status": "requested",
            "remaining_after": remaining, "owner_notified": False,
+           "purchase_channel_id": _channel_id_or_none(channel_id),
            "created_at": created, "created_at_iso": iso_now()}
     if item["id"] in DELIVERY_ITEMS:
         due = int(created + DELIVERY_SECONDS)
@@ -3846,7 +3887,9 @@ async def cmd_creator(ctx, *, args: str = "") -> None:
                 await ctx.reply("Gift a Drop needs someone to gift it to — use "
                                 "`.creator buy gift @user`.", mention_author=False)
                 return
-        res = await redeem(ctx.guild, ctx.author, key, recipient=recipient)
+        res = await redeem(ctx.guild, ctx.author, key, recipient=recipient,
+                           channel_id=getattr(getattr(ctx, "channel", None),
+                                              "id", None))
         if res.get("ok"):
             red = res.get("redemption") or (g.get("redemptions") or {}).get(res["id"]) or {}
             ping = ("Owner has been pinged to deliver it."

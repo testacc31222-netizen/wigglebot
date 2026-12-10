@@ -745,6 +745,45 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         finally:
             creator._channel = cur
 
+    async def test_mystery_announcements_stay_in_the_purchase_channel(self):
+        # Mystery reveals + deliveries post ONLY in the commands channel the
+        # drop was bought in — never wiggle-vids (submissions) or showcase.
+        cmd = FakeChannel(self.guild, "creator-commands")
+        self.guild.channels["creator-commands"] = cmd
+        g = creator.gdata(self.guild.id)
+        creator.add_credits(g, self.member.id, 1000, "test grant")
+        creator.save()
+        res = await creator.redeem(self.guild, self.member, "wheel",
+                                   channel_id=cmd.id)
+        self.assertTrue(res["ok"])
+        g = creator.gdata(self.guild.id)
+        red = g["redemptions"][res["id"]]
+        self.assertEqual(red["purchase_channel_id"], cmd.id)
+        approved = self.guild.channels["approved"]
+        subs = self.guild.channels["submissions"]
+        app_before, sub_before = len(approved.sent), len(subs.sent)
+        # Purchase already announced in the commands channel -> no duplicate,
+        # and nothing lands in showcase/submissions either way.
+        dup = await creator.announce_purchase_publicly(
+            self.guild, red, res.get("balance"), exclude_channel_id=cmd.id)
+        self.assertFalse(dup)
+        ok = await creator.announce_purchase_publicly(
+            self.guild, red, res.get("balance"))
+        self.assertTrue(ok)
+        self.assertEqual(len(cmd.sent), 1)
+        self.assertIn(res["cosmetic"], cmd.sent[-1].content)
+        self.assertEqual(len(approved.sent), app_before)
+        self.assertEqual(len(subs.sent), sub_before)
+        # Delivery announcement lands in the commands channel only too.
+        done = await creator.fulfill_redemption(self.guild, g, red, self.staff)
+        self.assertTrue(done["ok"])
+        self.assertEqual(len(cmd.sent), 2)
+        self.assertIn("Delivered", cmd.sent[-1].content)
+        self.assertIn(res["cosmetic"], cmd.sent[-1].content)
+        self.assertEqual(len(approved.sent), app_before)
+        self.assertEqual(len(subs.sent), sub_before)
+        self.assertTrue(any("delivered" in d for d in self.member.dms))
+
     async def test_duplicate_submission_is_rejected(self):
         async def fake_inspect(url, creator_doc, settings, session=None):
             return self.checks("approve")
