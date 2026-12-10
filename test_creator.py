@@ -136,7 +136,9 @@ class CreditTests(unittest.TestCase):
         self.assertIsNone(creator.find_item("nope"))
 
     def test_mystery_cosmetic_pool_and_roll(self):
-        self.assertEqual(len(creator.COSMETIC_POOL), 98)
+        self.assertEqual(len(creator.COSMETIC_POOL), 97)
+        self.assertNotIn("Chickenrun text (only for chicken run)",
+                         creator.COSMETIC_POOL)
         self.assertEqual(len(set(creator.COSMETIC_POOL)),
                          len(creator.COSMETIC_POOL))
         # Staff/admin-only items were deliberately left out of the pool.

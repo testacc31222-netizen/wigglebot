@@ -24,7 +24,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 import aiohttp
 import discord
 
-BUILD = "2026-12-09.9"  # bump on every push; printed at startup
+BUILD = "2026-12-09.10"  # bump on every push; printed at startup
 
 bm = None
 _bot = None
@@ -74,7 +74,7 @@ COSMETIC_POOL = [
     "Deer Antelers", "Aurora Skin", "Day 1 Headband", "Beach Ball Hat",
     "Giant Candy Cane", "Cauldron Balloon", "Ghost Balloon", "Grave Balloon",
     "Pumpkin Balloon", "Balloon Sword", "Bow Tie", "Candy Cane",
-    "Content Creator Badge", "Chickenrun text (only for chicken run)",
+    "Content Creator Badge",
     "Breakable Coconut", "Cherry Hat", "Shirt launch day", "DiscoBall Skin",
     "Dum Sticky Note", "Devil Sahur", "Devil Sahur Bat", "Egg Hat",
     "Elf Hat", "Bib", "Carving Fork", "Pumpkin Pie", "Fire Eye",
