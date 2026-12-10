@@ -607,6 +607,52 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(dup)
         self.assertEqual(len(approved.sent), before + 1)
 
+    async def test_delivery_announces_publicly_not_just_by_dm(self):
+        g = creator.gdata(self.guild.id)
+        creator.add_credits(g, self.member.id, 500, "test grant")
+        creator.save()
+        res = await creator.redeem(self.guild, self.member, "wheel")
+        self.assertTrue(res["ok"])
+        g = creator.gdata(self.guild.id)
+        red = g["redemptions"][res["id"]]
+        approved = self.guild.channels["approved"]
+        before = len(approved.sent)
+        done = await creator.fulfill_redemption(self.guild, g, red, self.staff)
+        self.assertTrue(done["ok"])
+        self.assertEqual(len(approved.sent), before + 1)
+        text = approved.sent[-1].content
+        self.assertIn("Delivered", text)
+        self.assertIn(res["cosmetic"], text)
+        self.assertIn(self.member.mention, text)
+        self.assertTrue(any("delivered" in d for d in self.member.dms))
+
+    async def test_public_announcement_falls_back_to_submissions_channel(self):
+        # No showcase/approved channel set -> submissions channel is the
+        # guaranteed public spot everyone can see.
+        cur = creator._channel
+
+        async def fake_channel(guild, key):
+            if key == "approved_channel":
+                return None
+            return guild.channels.get({"submissions_channel": "submissions"}.get(key, key))
+        creator._channel = fake_channel
+        try:
+            g = creator.gdata(self.guild.id)
+            creator.add_credits(g, self.member.id, 500, "test grant")
+            creator.save()
+            res = await creator.redeem(self.guild, self.member, "wheel")
+            self.assertTrue(res["ok"])
+            g = creator.gdata(self.guild.id)
+            red = g["redemptions"][res["id"]]
+            subs = self.guild.channels["submissions"]
+            before = len(subs.sent)
+            ok = await creator.announce_purchase_publicly(self.guild, red)
+            self.assertTrue(ok)
+            self.assertEqual(len(subs.sent), before + 1)
+            self.assertIn(res["cosmetic"], subs.sent[-1].content)
+        finally:
+            creator._channel = cur
+
     async def test_duplicate_submission_is_rejected(self):
         async def fake_inspect(url, creator_doc, settings, session=None):
             return self.checks("approve")

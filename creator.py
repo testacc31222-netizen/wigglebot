@@ -24,7 +24,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 import aiohttp
 import discord
 
-BUILD = "2026-12-09.4"  # bump on every push; printed at startup
+BUILD = "2026-12-09.5"  # bump on every push; printed at startup
 
 bm = None
 _bot = None
@@ -2062,6 +2062,9 @@ async def fulfill_redemption(guild, g: dict, red: dict | None, by=None) -> dict:
             await user.send(text)
         except (discord.Forbidden, discord.HTTPException):
             pass
+    # Public delivery announcement — everyone sees what they got, not just
+    # the private DM above.
+    await announce_delivery_publicly(guild, red)
     return {"ok": True, "redemption": red}
 
 
@@ -2306,14 +2309,33 @@ class ShopBuyView(discord.ui.View):
             return
         g = gdata(interaction.guild_id)
         red = (g.get("redemptions") or {}).get(res["id"]) or {}
-        # Also post where everyone can see it (public showcase channel).
+        text = public_purchase_text(member, red, res.get("balance"))
+        # PUBLIC announcement in this channel via a normal channel message.
+        # A button response can stay invisible to everyone else when the
+        # shop panel message itself was ephemeral, so never rely on the
+        # interaction response alone for the reveal.
+        channel = getattr(interaction, "channel", None)
+        posted_here = False
+        if channel is not None:
+            try:
+                await channel.send(
+                    text,
+                    allowed_mentions=discord.AllowedMentions(users=True))
+                posted_here = True
+            except (discord.Forbidden, discord.HTTPException, AttributeError):
+                posted_here = False
+        # Also post where everyone can see it (showcase/submissions channel).
         await announce_purchase_publicly(
             interaction.guild, red, res.get("balance"),
-            exclude_channel_id=getattr(
-                getattr(interaction, "channel", None), "id", None))
-        await interaction.response.send_message(
-            public_purchase_text(member, red, res.get("balance")),
-            mention_author=False)
+            exclude_channel_id=(getattr(channel, "id", None)
+                                if posted_here else None))
+        if posted_here:
+            await interaction.response.send_message(
+                f"✅ Bought **{red.get('name')}** — request `{res['id']}`. "
+                "Announced publicly in this channel.",
+                ephemeral=True)
+        else:
+            await interaction.response.send_message(text, mention_author=False)
 
 
 class CreatorGiftModal(discord.ui.Modal, title="Gift a Mystery Drop"):
@@ -2909,25 +2931,80 @@ def public_purchase_text(buyer, red: dict, balance=None) -> str:
             f"request `{rid}`.{balance_txt} Staff will follow up to deliver it.")
 
 
+async def _public_announce_channel(guild):
+    """Channel guaranteed to be creator-visible: showcase, else submissions."""
+    for key in ("approved_channel", "submissions_channel"):
+        try:
+            ch = await _channel(guild, key)
+        except Exception:  # noqa: BLE001 - announcement is best-effort
+            continue
+        if ch is not None:
+            return ch
+    return None
+
+
 async def announce_purchase_publicly(guild, red: dict, balance=None,
                                      exclude_channel_id=None) -> bool:
     """Post the purchase announcement where EVERYONE can see it.
 
-    Sends to the approved/showcase channel (public) when one is set, so the
-    reveal isn't limited to whoever happens to be in the channel the command
-    or button was used in. Returns True when posted. Skips when the showcase
-    channel is the channel the purchase already replied in (no duplicates).
+    Sends to the approved/showcase channel (public) when one is set, else
+    the submissions channel, so the reveal isn't limited to whoever happens
+    to be in the channel the command or button was used in. Returns True
+    when posted. Skips when that channel is the channel the purchase
+    already replied in (no duplicates).
     """
-    try:
-        ch = await _channel(guild, "approved_channel")
-    except Exception:  # noqa: BLE001 - announcement is best-effort
-        return False
+    ch = await _public_announce_channel(guild)
     if ch is None:
         return False
     if exclude_channel_id and getattr(ch, "id", None) == exclude_channel_id:
         return False
     try:
         await ch.send(public_purchase_text(None, red, balance),
+                      allowed_mentions=discord.AllowedMentions(users=True))
+    except (discord.Forbidden, discord.HTTPException):
+        return False
+    return True
+
+
+def public_delivery_text(red: dict) -> str:
+    """Public 'delivered!' announcement — everyone sees what they got."""
+    item_id = red.get("item")
+    rid = red.get("id") or ""
+    who = f"<@{_beneficiary_id(red) or red.get('user_id')}>"
+    cosmetic = red.get("cosmetic") or red.get("wheel_prize") or ""
+    if item_id == "gift":
+        return (f"🎉 Delivered! <@{red.get('user_id')}> gifted a **Mystery "
+                f"Cosmetic Drop** to {who} — they got **{cosmetic}**! 🎁 "
+                f"(Request `{rid}`)")
+    if item_id == "wheel":
+        return (f"🎉 Delivered! {who} got **{cosmetic}** in-game! 🎁 "
+                f"(Request `{rid}`)")
+    if item_id == "gold":
+        return (f"🎉 Delivered! {who} got "
+                f"**{fmt_int(red.get('gold_amount') or 100)} Gold**! 🪙 "
+                f"(Request `{rid}`)")
+    if item_id == "doublecredit":
+        return (f"✨ Activated! {who}'s **2× Credits Voucher** is on — "
+                "their next approved video earns **double credits**! "
+                f"(Request `{rid}`)")
+    if item_id == "reroll":
+        return (f"🎲 Delivered! {who}'s reroll is set: "
+                f"**{red.get('old_cosmetic')}** → **{cosmetic}**! "
+                f"(Request `{rid}`)")
+    return (f"🎉 Delivered! {who} got **{red.get('name') or 'reward'}**! "
+            f"(Request `{rid}`)")
+
+
+async def announce_delivery_publicly(guild, red: dict,
+                                     exclude_channel_id=None) -> bool:
+    """Post the delivery announcement in the public creator channel."""
+    ch = await _public_announce_channel(guild)
+    if ch is None:
+        return False
+    if exclude_channel_id and getattr(ch, "id", None) == exclude_channel_id:
+        return False
+    try:
+        await ch.send(public_delivery_text(red),
                       allowed_mentions=discord.AllowedMentions(users=True))
     except (discord.Forbidden, discord.HTTPException):
         return False

@@ -80,6 +80,26 @@ class ButtonFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(g["redemptions"][rid]["owner_notified"])
         self.assertEqual(creator.credits(g, self.member.id), 750)
 
+    async def test_shop_button_announces_publicly_in_the_channel(self):
+        """The reveal must be a real public channel message — a button reply
+        from an ephemeral shop panel is only visible to the buyer."""
+        g = creator.gdata(self.guild.id)
+        creator.add_credits(g, self.member.id, 500, "test grant")
+        creator.save()
+        interaction = FakeInteraction(self.guild, self.member)
+        interaction.channel = self.guild.channels["submissions"]
+        await creator.ShopBuyView()._buy_item(interaction, "wheel")
+
+        g = creator.gdata(self.guild.id)
+        red = next(iter(g["redemptions"].values()))
+        public = self.guild.channels["submissions"].sent
+        self.assertEqual(len(public), 1)
+        self.assertIn(red["cosmetic"], public[0].content)
+        self.assertIn("12 hours", public[0].content)
+        # Buyer still gets a (private) acknowledgement on the interaction.
+        self.assertIn("Announced publicly", interaction.response.sent[-1][0])
+        self.assertTrue(interaction.response.sent[-1][1].get("ephemeral"))
+
     async def test_delivery_card_lookup_survives_lost_mapping(self):
         """Old cards still resolve through message_id / the printed request id."""
         g = creator.gdata(self.guild.id)
