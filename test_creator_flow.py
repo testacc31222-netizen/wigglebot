@@ -551,6 +551,98 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sub2["credits"], 50)  # voucher consumed; no new mission bonus
         self.assertNotIn("double_credit_bonus", sub2)
 
+    def _make_sub_for_window(self, g, sid, duration_s=400):
+        sub = {"id": sid, "user_id": str(self.member.id), "status": "needs_review",
+               "title": "vid", "platform": "youtube",
+               "url": f"https://www.youtube.com/watch?v={sid}",
+               "checks": {"duration_s": duration_s}, "reasons": []}
+        g["submissions"][sid] = sub
+        return sub
+
+    async def test_double_window_doubles_every_approval_while_running(self):
+        g = creator.gdata(self.guild.id)
+        creator.set_double_window(g, 3600, by=self.staff)
+        creator.save()
+        self.assertIsNotNone(creator.double_window(g))
+        sub1 = self._make_sub_for_window(g, "VC-WIN001")
+        ok1 = await creator.approve_submission(self.guild, sub1, self.staff, source="button")
+        self.assertTrue(ok1["ok"], ok1)
+        # 50 base + 10 long + 25 weekly mission = 85, doubled by the window.
+        self.assertEqual(sub1["credits"], 170)
+        self.assertEqual(sub1["double_window_bonus"], 85)
+        self.assertIn("Server double-credit event (x2)", sub1["credit_notes"])
+        self.assertEqual(creator.credits(g, self.member.id), 170)
+        # Progress shows the live event.
+        prog = creator.progress_embed(self.guild, g, self.member)
+        self.assertIn("Double credits event",
+                      "\n".join(f.name for f in prog.fields))
+        # Turn it off: next approval pays normal (50 base, mission already taken).
+        creator.clear_double_window(g)
+        sub2 = self._make_sub_for_window(g, "VC-WIN002", duration_s=None)
+        ok2 = await creator.approve_submission(self.guild, sub2, self.staff, source="button")
+        self.assertTrue(ok2["ok"], ok2)
+        self.assertEqual(sub2["credits"], 50)
+        self.assertNotIn("double_window_bonus", sub2)
+
+    async def test_double_window_expired_does_not_double(self):
+        g = creator.gdata(self.guild.id)
+        creator.set_double_window(g, 3600, by=self.staff)
+        g["double_window"]["ends_at"] = creator.now_ts() - 1
+        sub = self._make_sub_for_window(g, "VC-WIN003")
+        ok = await creator.approve_submission(self.guild, sub, self.staff, source="button")
+        self.assertTrue(ok["ok"], ok)
+        self.assertEqual(sub["credits"], 85)
+        self.assertNotIn("double_window_bonus", sub)
+        self.assertIsNone(creator.double_window(g))  # expired window cleared
+
+    async def test_double_window_stacks_with_voucher(self):
+        g = creator.gdata(self.guild.id)
+        g["double_credit"][str(self.member.id)] = {
+            "order_id": "RD-VOUCH", "activated_at": creator.now_ts(), "used_at": None}
+        creator.set_double_window(g, 3600, by=self.staff)
+        sub = self._make_sub_for_window(g, "VC-WIN004", duration_s=None)
+        ok = await creator.approve_submission(self.guild, sub, self.staff, source="button")
+        self.assertTrue(ok["ok"], ok)
+        # 50 base + 25 mission = 75 -> window x2 = 150 -> voucher x2 = 300.
+        self.assertEqual(sub["double_window_bonus"], 75)
+        self.assertEqual(sub["double_credit_bonus"], 150)
+        self.assertEqual(sub["credits"], 300)
+
+    async def test_double_command_starts_stops_and_reports(self):
+        g = creator.gdata(self.guild.id)
+
+        def make_ctx(author):
+            replies = []
+            ctx = SimpleNamespace(
+                guild=self.guild, author=author,
+                channel=self.guild.channels["submissions"],
+                message=SimpleNamespace(mentions=[]))
+
+            async def reply(text=None, embed=None, view=None, mention_author=False):
+                replies.append(text)
+            ctx.reply = reply
+            return ctx, replies
+
+        ctx, replies = make_ctx(self.staff)
+        await creator.cmd_creator(ctx, args="double 12h")
+        self.assertIn("Double credits ON", replies[-1])
+        self.assertIsNotNone(creator.double_window(g))
+        # Announced in the approved/showcase channel too.
+        self.assertTrue(any("Double credits ON" in (m.content or "")
+                            for m in self.guild.channels["approved"].sent))
+        await creator.cmd_creator(ctx, args="double")
+        self.assertIn("Double credits are ON", replies[-1])
+        await creator.cmd_creator(ctx, args="double off")
+        self.assertIn("turned **off**", replies[-1])
+        self.assertIsNone(creator.double_window(g))
+        await creator.cmd_creator(ctx, args="double soon")
+        self.assertIn("couldn't read", replies[-1])
+        # Creators can't start one themselves.
+        ctx2, replies2 = make_ctx(self.member)
+        await creator.cmd_creator(ctx2, args="double 1w")
+        self.assertIn("Only staff", replies2[-1])
+        self.assertIsNone(creator.double_window(g))
+
     async def test_pending_order_blocks_buying_the_same_reward_again(self):
         """One pending order per reward: no stacking a pile of undelivered buys."""
         g = creator.gdata(self.guild.id)

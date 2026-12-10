@@ -24,7 +24,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 import aiohttp
 import discord
 
-BUILD = "2026-12-09.7"  # bump on every push; printed at startup
+BUILD = "2026-12-09.8"  # bump on every push; printed at startup
 
 bm = None
 _bot = None
@@ -279,6 +279,7 @@ def gdata(guild_id) -> dict:
     g.setdefault("by_withdraw_message", {})
     g.setdefault("pending_withdrawals", {})
     g.setdefault("double_credit", {})
+    g.setdefault("double_window", {})
     for k, v in DEFAULTS.items():
         g["settings"].setdefault(k, v)
     # Older saves were created when the default minimum was 60s, then 15s. Skits and
@@ -1099,6 +1100,15 @@ def progress_embed(guild, g: dict, member: discord.Member) -> discord.Embed:
         em.add_field(
             name="Next tier",
             value=f"**{nxt['name']}** at {nxt['videos']} videos — **{remaining}** to go",
+            inline=False)
+
+    window_now = double_window(g)
+    if window_now:
+        ends = int(window_now["ends_at"])
+        em.add_field(
+            name="🎉 Double credits event",
+            value=f"**ACTIVE** — every approved video pays **double credits** "
+                  f"until <t:{ends}:R> (<t:{ends}:F>)",
             inline=False)
 
     # ---- Section 2: linked channel(s) -------------------------------------
@@ -2010,6 +2020,74 @@ def active_double_credit(g: dict, user_id) -> dict | None:
     return None
 
 
+_DURATION_UNITS = {
+    "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1,
+    "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
+    "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
+    "d": 86400, "day": 86400, "days": 86400,
+    "w": 604800, "week": 604800, "weeks": 604800,
+}
+
+
+def parse_duration(text: str) -> int | None:
+    """Parse a staff double-window length like `12m`, `12h`, `1d`, `1w`.
+
+    A bare number means minutes. Returns seconds, or None when unusable
+    (zero, negative, unknown unit, or over a year).
+    """
+    raw = (text or "").strip().lower()
+    if not raw:
+        return None
+    m = re.fullmatch(r"(\d+)\s*([a-z]+)?", raw)
+    if not m:
+        return None
+    n = int(m.group(1))
+    unit = m.group(2)
+    if unit is None:
+        mult = 60  # bare number = minutes
+    elif unit in _DURATION_UNITS:
+        mult = _DURATION_UNITS[unit]
+    else:
+        return None
+    secs = n * mult
+    return secs if 0 < secs <= 366 * 86400 else None
+
+
+def double_window(g: dict, now: float | None = None) -> dict | None:
+    """The live server-wide double-credits window, if one is running.
+
+    Expired windows clear themselves lazily on read.
+    """
+    w = g.get("double_window") or {}
+    try:
+        ends = float(w.get("ends_at") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not ends:
+        return None
+    current = now_ts() if now is None else now
+    if ends > current:
+        return {**w, "ends_at": ends, "remaining_s": ends - current}
+    g.pop("double_window", None)
+    return None
+
+
+def set_double_window(g: dict, seconds: int, by=None, now: float | None = None) -> dict:
+    """Start (or restart) the server-wide double-credits window."""
+    current = now_ts() if now is None else now
+    w = {"started_at": current, "ends_at": current + int(seconds),
+         "duration_s": int(seconds),
+         "by": str(getattr(by, "id", by) or ""),
+         "by_name": str(getattr(by, "display_name", None)
+                        or getattr(by, "name", None) or "")}
+    g["double_window"] = w
+    return w
+
+
+def clear_double_window(g: dict) -> None:
+    g.pop("double_window", None)
+
+
 async def fulfill_redemption(guild, g: dict, red: dict | None, by=None) -> dict:
     if not red:
         return {"ok": False, "error": "Redemption not found."}
@@ -2516,9 +2594,19 @@ async def approve_submission(guild, sub: dict, staff: discord.abc.User, source="
         "ledger": copy.deepcopy(g.get("ledger", [])),
         "missions": copy.deepcopy(g.get("missions", {})),
         "double_credit": copy.deepcopy(g.get("double_credit", {})),
+        "double_window": copy.deepcopy(g.get("double_window", {})),
     }
     amount = credits_for(g, sub["user_id"], (sub.get("checks") or {}).get("duration_s"),
                          commit=True)
+    # A running server-wide double-credits window doubles every approval made
+    # while it is live. Unlike the voucher it is not consumed; it just ends.
+    window = double_window(g)
+    if window:
+        before_window = amount["total"]
+        amount["total"] = before_window * 2
+        amount.setdefault("notes", []).append("Server double-credit event (x2)")
+        sub["double_window_bonus"] = before_window
+        sub["double_window_ends_at"] = window["ends_at"]
     # An active 2× Credits Voucher doubles this approval exactly once. It is
     # consumed here (and only here — never by a preview) and restored by the
     # snapshot rollback if the save below fails.
@@ -2543,13 +2631,14 @@ async def approve_submission(guild, sub: dict, staff: discord.abc.User, source="
     if amount["mission"]:
         sub["mission_bonus"] = amount["mission"]
         sub["mission_notes"] = amount["notes"]
-    if voucher:
+    if voucher or window:
         sub["credit_notes"] = amount["notes"]
     if not save():
         g["credits"] = snapshot["credits"]
         g["ledger"] = snapshot["ledger"]
         g["missions"] = snapshot["missions"]
         g["double_credit"] = snapshot["double_credit"]
+        g["double_window"] = snapshot["double_window"]
         sub.clear()
         sub.update(snapshot["sub"])
         sub["status"] = "needs_review"
@@ -3365,6 +3454,7 @@ Your server may have a **creator command channel** — if a command here points 
 `.creator allowance amount <gold>` — change the monthly amount
 `.creator allowance on|off` — toggle the monthly allowance
 `.creator orders` — pending and recent shop purchases
+`.creator double <12m|12h|1d|1w>` — double credits for ALL creators for that long (staff; `off` stops it, no arg shows status)
 `.creator withdraw list` — gold withdrawal requests
 `.creator withdraw accept <id>` — accept a gold withdrawal
 `.creator withdraw cancel <id>` — cancel a gold withdrawal
@@ -3403,6 +3493,57 @@ async def cmd_creator(ctx, *, args: str = "") -> None:
         if not isinstance(ctx.author, discord.Member):
             return
         await ctx.reply(embed=progress_embed(ctx.guild, g, ctx.author), mention_author=False)
+        return
+
+    if sub in ("double", "2x", "doublecredits", "boost"):
+        if not is_staff(ctx.author):
+            await ctx.reply("Only staff can start a double-credits event.",
+                            mention_author=False)
+            return
+        arg = (rest.split()[0] if rest.split() else "").lower()
+        usage = ("Usage: `.creator double <12m|12h|1d|1w>` to switch double "
+                 "credits on for every creator, `.creator double off` to stop "
+                 "it early, `.creator double` to check what's running.")
+        if arg in ("", "status"):
+            w = double_window(g)
+            if w:
+                ends = int(w["ends_at"])
+                await ctx.reply(
+                    f"🎉 **Double credits are ON** until <t:{ends}:F> "
+                    f"(<t:{ends}:R>) — every approved video pays double. "
+                    "Stop it early with `.creator double off`.",
+                    mention_author=False)
+            else:
+                await ctx.reply(f"No double-credits event is running.\n{usage}",
+                                mention_author=False)
+            return
+        if arg in ("off", "stop", "end"):
+            if double_window(g):
+                clear_double_window(g)
+                save()
+                await ctx.reply("🛑 Double credits turned **off** — approvals "
+                                "pay normal credits again.", mention_author=False)
+            else:
+                await ctx.reply("No double-credits event is running.", mention_author=False)
+            return
+        secs = parse_duration(arg)
+        if not secs:
+            await ctx.reply(f"I couldn't read that length. {usage}",
+                            mention_author=False)
+            return
+        w = set_double_window(g, secs, by=ctx.author)
+        save()
+        ends = int(w["ends_at"])
+        text = (f"🎉 **Double credits ON for all creators!** Every approved video "
+                f"pays **double credits** until <t:{ends}:F> (<t:{ends}:R>). "
+                "Stop it early any time with `.creator double off`.")
+        await ctx.reply(text, mention_author=False)
+        announce_ch = await _public_announce_channel(ctx.guild)
+        if announce_ch is not None and getattr(announce_ch, "id", None) != getattr(ctx.channel, "id", None):
+            try:
+                await announce_ch.send(text, allowed_mentions=discord.AllowedMentions.none())
+            except (discord.Forbidden, discord.HTTPException):
+                pass
         return
 
     if sub in ("tutorial", "guide", "howto", "start"):

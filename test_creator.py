@@ -162,6 +162,17 @@ class CreditTests(unittest.TestCase):
                          creator.COSMETIC_POOL[1])
         self.assertEqual(creator.roll_wheel(Rng(0))["tier"], "")
 
+    def test_parse_duration_for_double_window(self):
+        self.assertEqual(creator.parse_duration("12m"), 12 * 60)
+        self.assertEqual(creator.parse_duration("12h"), 12 * 3600)
+        self.assertEqual(creator.parse_duration("1d"), 86400)
+        self.assertEqual(creator.parse_duration("1w"), 604800)
+        self.assertEqual(creator.parse_duration("30"), 30 * 60)  # bare = minutes
+        self.assertEqual(creator.parse_duration(" 2 Hours "), 7200)
+        self.assertEqual(creator.parse_duration("45s"), 45)
+        for bad in ("", "0", "0h", "-5h", "abc", "12x", "h12", "1.5h"):
+            self.assertIsNone(creator.parse_duration(bad), bad)
+
     def test_cosmetic_due_text_flags_overdue(self):
         red = {"item": "wheel", "status": "requested",
                "cosmetic_due_at": 1000, "created_at": 0}
