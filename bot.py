@@ -324,6 +324,7 @@ DEFAULT_GUILD_CONFIG = {
     "ticket_staff_role_id": None,  # staff role added to new ticket threads
     "ticket_opener_role_id": None,  # role ticket openers carry (granted thread-send)
     "ticket_log_channel_id": None,  # transcripts posted here on close
+    "ticket_cooldown_seconds": 60,  # min wait after a ticket closes before opening another
     # --- staff directory (custom team listing) ---
     "staffdir_channel_id": None,
     "staffdir_message_id": None,
@@ -4633,6 +4634,53 @@ async def _ensure_ticket_thread_access(guild, thread, cfg: dict,
     return result
 
 
+def _ticket_open_block(guild_id, user, cfg=None):
+    """Anti-spam gate for opening tickets. Returns an error string, or None.
+
+    One OPEN ticket per member at a time, plus a short cooldown
+    (`ticket_cooldown_seconds`, default 60s) after a ticket closes, so
+    nobody can flood the server with ticket threads. Staff/owners are
+    exempt (they test and manage tickets)."""
+    if user is None or getattr(user, "id", None) is None:
+        return "I couldn't tell who you are — try again in the server."
+    cfg = cfg if cfg is not None else get_config(guild_id)
+    try:
+        if _ticket_is_staff(user, cfg):
+            return None
+    except Exception:
+        pass
+    store = _ticket_store(guild_id)
+    uid = user.id
+    last_closed = 0.0
+    for num, rec in store["tickets"].items():
+        if rec.get("owner_id") != uid:
+            continue
+        if rec.get("status") == "open":
+            ch_id = rec.get("channel_id")
+            where = f" in <#{ch_id}>" if ch_id else ""
+            return (f"You already have an open ticket (#{num}{where}). "
+                    "Please finish that one first — staff can only help "
+                    "with one ticket at a time.")
+        closed = rec.get("closed") or rec.get("created") or 0
+        try:
+            last_closed = max(last_closed, float(closed))
+        except (TypeError, ValueError):
+            pass
+    try:
+        cooldown = int(cfg.get("ticket_cooldown_seconds", 60) or 0)
+    except (TypeError, ValueError):
+        cooldown = 60
+    cooldown = max(0, min(cooldown, 3600))
+    if cooldown and last_closed:
+        remaining = cooldown - (time.time() - last_closed)
+        if remaining > 0:
+            secs = int(remaining + 0.999)
+            return (f"Slow down — you can open another ticket in about "
+                    f"{secs}s. If staff closed your last ticket by mistake, "
+                    f"ask them in chat and they'll reopen it for you.")
+    return None
+
+
 async def _ticket_create(guild, user, subject: str, fallback_channel=None):
     cfg = get_config(guild.id)
     if not cfg.get("ticket_enabled", True):
@@ -4644,6 +4692,9 @@ async def _ticket_create(guild, user, subject: str, fallback_channel=None):
         ch = ch.parent
     if not isinstance(ch, discord.TextChannel):
         return None, "No ticket channel is set up. Ask staff to run `.ticketsetup #channel @role`."
+    block = _ticket_open_block(guild.id, user, cfg)
+    if block:
+        return None, block
     store = _ticket_store(guild.id)
     store["seq"] = int(store.get("seq", 0)) + 1
     num = store["seq"]
@@ -4782,6 +4833,13 @@ class TicketPanelView(discord.ui.View):
     @discord.ui.button(label="Open a ticket", style=discord.ButtonStyle.primary,
                        custom_id="wigglesworth_ticket_open")
     async def open_ticket(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.guild is not None:
+            block = _ticket_open_block(
+                interaction.guild.id, interaction.user,
+                get_config(interaction.guild.id))
+            if block:
+                await interaction.response.send_message(block, ephemeral=True)
+                return
         await interaction.response.send_modal(TicketModal())
 
 

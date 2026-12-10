@@ -91,6 +91,52 @@ class TicketTests(unittest.TestCase):
                                         opener, staff_role)
         self.assertEqual([m.id for m in invitees], [1, 100])
 
+    # ---- anti-spam: one open ticket per member + cooldown ----
+
+    def test_ticket_cooldown_default_is_60s(self):
+        self.assertEqual(bot.DEFAULT_GUILD_CONFIG["ticket_cooldown_seconds"], 60)
+
+    def test_open_block_one_open_ticket_at_a_time(self):
+        import time as _time
+        store = bot._ticket_store(999991)
+        store["tickets"]["0001"] = {"channel_id": 555, "owner_id": 777,
+                                    "status": "open", "created": _time.time(),
+                                    "closed": None}
+        kid = self._member(777)
+        cfg = {"ticket_cooldown_seconds": 60, "ticket_staff_role_id": 42}
+        block = bot._ticket_open_block(999991, kid, cfg)
+        self.assertIn("already have an open ticket", block)
+        self.assertIn("#0001", block)
+        self.assertIn("<#555>", block)
+        # Someone else opening their first ticket is not blocked by this.
+        self.assertIsNone(bot._ticket_open_block(999991, self._member(778), cfg))
+
+    def test_open_block_cooldown_after_close(self):
+        import time as _time
+        store = bot._ticket_store(999991)
+        kid = self._member(777)
+        cfg = {"ticket_cooldown_seconds": 60, "ticket_staff_role_id": 42}
+        store["tickets"]["0002"] = {"channel_id": 556, "owner_id": 777,
+                                    "status": "closed",
+                                    "created": _time.time() - 600,
+                                    "closed": _time.time() - 10}
+        block = bot._ticket_open_block(999991, kid, cfg)
+        self.assertIn("Slow down", block)
+        # Long after the cooldown, opening is fine again.
+        store["tickets"]["0002"]["closed"] = _time.time() - 3600
+        self.assertIsNone(bot._ticket_open_block(999991, kid, cfg))
+
+    def test_open_block_exempts_staff(self):
+        import time as _time
+        store = bot._ticket_store(999991)
+        store["tickets"]["0003"] = {"channel_id": 557, "owner_id": 779,
+                                    "status": "closed",
+                                    "created": _time.time() - 5,
+                                    "closed": _time.time() - 1}
+        admin = self._member(779, admin=True)
+        cfg = {"ticket_cooldown_seconds": 60, "ticket_staff_role_id": 42}
+        self.assertIsNone(bot._ticket_open_block(999991, admin, cfg))
+
     # ---- ticketsetup target parsing (picker mentions or pasted IDs) ----
 
     TICKET_CH = 1579237355024416952
