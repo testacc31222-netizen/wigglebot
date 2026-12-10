@@ -39,7 +39,7 @@ class TicketTests(unittest.TestCase):
     def test_ticket_commands_registered(self):
         names = {c.name for c in bot.bot.commands}
         for name in ("ticket", "ticketsetup", "ticketpanel", "ticketclose",
-                     "ticketlist", "ticketadd", "ticketjoin"):
+                     "ticketlist", "ticketadd", "ticketjoin", "ticketfix"):
             self.assertIn(name, names)
 
     def _member(self, uid, admin=False, roles=None):
@@ -148,6 +148,71 @@ class TicketTests(unittest.TestCase):
         self.assertEqual(chans, [])
         self.assertEqual([r.id for r in found_roles], [self.STAFF_ROLE])
         self.assertEqual(unresolved, [999999999999999999])
+
+
+class _FakePermChannel:
+    def __init__(self, cid, synced=False, parent=None):
+        self.id = cid
+        self.permissions_synced = synced
+        self.parent = parent
+        self.calls = []
+
+    async def set_permissions(self, role, **kwargs):
+        self.calls.append((getattr(role, "id", None), kwargs))
+
+
+class _FakeThread:
+    def __init__(self, parent):
+        self.parent = parent
+        self.parent_id = parent.id
+        self.edits = []
+
+    async def edit(self, **kwargs):
+        self.edits.append(kwargs)
+
+
+class TicketAccessTests(unittest.IsolatedAsyncioTestCase):
+    OPENER_ROLE = 1551097539804008585
+    SUPPORT_ROLE = 1580366184774111414
+
+    def _setup(self, synced=False):
+        everyone = NS(id=111)
+        support = NS(id=self.SUPPORT_ROLE)
+        opener = NS(id=self.OPENER_ROLE)
+        roles = {self.SUPPORT_ROLE: support, self.OPENER_ROLE: opener}
+        category = _FakePermChannel(222)
+        parent = _FakePermChannel(333, synced=synced,
+                                  parent=category if synced else None)
+        guild = NS(id=999994, default_role=everyone,
+                   get_role=lambda rid: roles.get(int(rid)),
+                   get_channel=lambda cid: parent if int(cid) == 333 else category)
+        thread = _FakeThread(parent)
+        cfg = {"ticket_staff_role_id": self.SUPPORT_ROLE,
+               "ticket_opener_role_id": self.OPENER_ROLE}
+        return guild, thread, parent, category, cfg
+
+    async def test_access_grants_thread_send_not_channel_send(self):
+        guild, thread, parent, category, cfg = self._setup()
+        result = await bot._ensure_ticket_thread_access(
+            guild, thread, cfg, parent_channel=parent)
+        granted = {cid for cid, _ in parent.calls}
+        self.assertEqual(granted, {111, self.SUPPORT_ROLE, self.OPENER_ROLE})
+        for _, kwargs in parent.calls:
+            self.assertTrue(kwargs.get("send_messages_in_threads"))
+            self.assertTrue(kwargs.get("view_channel"))
+            self.assertTrue(kwargs.get("read_message_history"))
+            self.assertNotIn("send_messages", kwargs)  # panel channel stays read-only
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(thread.edits, [{"locked": False, "archived": False}])
+
+    async def test_access_also_grants_synced_category(self):
+        guild, thread, parent, category, cfg = self._setup(synced=True)
+        await bot._ensure_ticket_thread_access(guild, thread, cfg,
+                                               parent_channel=parent)
+        self.assertTrue(parent.calls)
+        self.assertTrue(category.calls)
+        for _, kwargs in category.calls:
+            self.assertTrue(kwargs.get("send_messages_in_threads"))
 
 
 if __name__ == "__main__":

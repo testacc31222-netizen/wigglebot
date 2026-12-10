@@ -24,7 +24,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 import aiohttp
 import discord
 
-BUILD = "2026-12-08.3"  # bump on every push; printed at startup
+BUILD = "2026-12-09.2"  # bump on every push; printed at startup
 
 bm = None
 _bot = None
@@ -46,19 +46,63 @@ SITE_DATA_URL = os.getenv(
 REWARD_CATALOG = [
     {"id": "cash", "name": "In-game cash bundle", "price": 250, "kind": "In-game",
      "desc": "A bundle of in-game cash handed over by staff."},
-    {"id": "wheel", "name": "Cosmetic crate — wheel spin", "price": 400, "kind": "Cosmetic",
-     "desc": "Spin the wheel for a random cosmetic. Odds are posted in the shop."},
+    {"id": "wheel", "name": "Mystery Cosmetic Drop", "price": 400, "kind": "Cosmetic",
+     "desc": "A random cosmetic is picked instantly and shown to you. Staff deliver it in-game within 12 hours."},
     {"id": "doublexp", "name": "Double XP weekend (whole server)", "price": 1500,
      "kind": "Community",
      "desc": "Staff turns on double XP for the whole server for one weekend."},
+    {"id": "gold", "name": "Extra Gold", "price": 300, "kind": "In-game",
+     "desc": "100 Gold delivered in-game by staff within 12 hours."},
+    {"id": "gift", "name": "Gift a Drop", "price": 450, "kind": "Cosmetic",
+     "desc": "Buy a Mystery Cosmetic Drop for another creator. They get a random "
+              "cosmetic, picked instantly; staff deliver it in-game within 12 hours.",
+     "aliases": ["giftadrop", "gift-a-drop"]},
+    {"id": "reroll", "name": "Reroll Token", "price": 150, "kind": "Cosmetic",
+     "desc": "Swap the cosmetic on your pending Mystery Drop once. The new "
+              "cosmetic gets a fresh 12-hour delivery window.",
+     "aliases": ["rerolltoken", "reroll-token"]},
+    {"id": "doublecredit", "name": "2× Credits Voucher", "price": 600, "kind": "Boost",
+     "desc": "Staff activate it within 12 hours; your next approved video earns "
+              "double credits. Only one voucher can be active at a time.",
+     "aliases": ["2x", "voucher", "double-credits", "doublecredits"]},
 ]
 
-# Cosmetic wheel weights. Keep these public in the shop embed; total must be 100.
-WHEEL_PRIZES = [
-    {"tier": "Common", "chance": 60, "label": "common cosmetic"},
-    {"tier": "Rare", "chance": 30, "label": "rare cosmetic"},
-    {"tier": "Limited", "chance": 10, "label": "limited cosmetic"},
+# Mystery Cosmetic Drop pool: every cosmetic has an equal chance (option 1A).
+# Add/remove names here to change what buyers can win. Staff/admin-only items
+# were deliberately left out of this pool.
+COSMETIC_POOL = [
+    "Deer Antelers", "Aurora Skin", "Day 1 Headband", "Beach Ball Hat",
+    "Giant Candy Cane", "Cauldron Balloon", "Ghost Balloon", "Grave Balloon",
+    "Pumpkin Balloon", "Balloon Sword", "Bow Tie", "Candy Cane",
+    "Content Creator Badge", "Chickenrun text (only for chicken run)",
+    "Breakable Coconut", "Cherry Hat", "Shirt launch day", "DiscoBall Skin",
+    "Dum Sticky Note", "Devil Sahur", "Devil Sahur Bat", "Egg Hat",
+    "Elf Hat", "Bib", "Carving Fork", "Pumpkin Pie", "Fire Eye",
+    "Red Beenie", "Flash light 2", "Frostbite Skin", "Ghost Eye",
+    "Gingerbread Man", "GlassSkin", "Gold Banana", "Gold Cane", "Gold Eyes",
+    "Gold Monocle", "Gold Skin", "Gold Tophat", "Glitch Skin",
+    "Gold Earring", "Hacker Eyes", "Hacker Skin", "Cone Hat", "Headband",
+    "Head Goggles", "Plunger Hat", "BucketHat", "chef hat", "BlueSunhat",
+    "GreenSunHat", "Ice Eye", "Leaf Blower", "Face Leaf", "LifeForm Skin",
+    "Magma Skin", "Mod Menu Advanced", "Nose Ring", "Party Hat", "Shovel",
+    "Pool Noodle", "Parasite Skin", "Pumpkin Head", "Rubber Duck Float",
+    "Red Eyes", "Rake Holdable", "Rovar Skin", "Fez", "Reindeer Antlers",
+    "Rudolph Nose", "Russian Hat", "Sus Chef Hat", "Scarf", "Slime Eye",
+    "Snow Globe", "Space Skin", "Sus Plunger", "Sus Sun Hat", "S tung bat",
+    "Stung head", "Tye-Dye skin", "Tiger Skin", "Top Hat", "Toxic Skin",
+    "Toilet Paper Hat", "Train Whistle", "Tung Wings", "VIP SUIT",
+    "Void Eyes", "Witch Hat", "White Eyes", "Witness Skin", "Wretched Skin",
+    "Lumberjack Axe", "Hand Bell", "Santa Hat", "Christmas Lights",
+    "Christmas Sweater",
 ]
+
+# Mystery drop delivery window. Staff still deliver in-game manually, but the
+# order card and `.creator orders` show the due time and flag overdue orders.
+COSMETIC_DELIVERY_SECONDS = 12 * 60 * 60
+# Every staff-delivered reward (drops, gifts, gold, voucher activation) is
+# promised within this window; orders show the due time and flag overdue ones.
+DELIVERY_SECONDS = COSMETIC_DELIVERY_SECONDS
+DELIVERY_ITEMS = {"wheel", "gift", "gold", "doublecredit"}
 
 TIERS = [
     {"id": "creator", "name": "Creator", "videos": 0, "multiplier": 1.0,
@@ -234,6 +278,7 @@ def gdata(guild_id) -> dict:
     g.setdefault("withdrawals", {})
     g.setdefault("by_withdraw_message", {})
     g.setdefault("pending_withdrawals", {})
+    g.setdefault("double_credit", {})
     for k, v in DEFAULTS.items():
         g["settings"].setdefault(k, v)
     # Older saves were created when the default minimum was 60s, then 15s. Skits and
@@ -1111,7 +1156,8 @@ def tutorial_embed(member=None) -> discord.Embed:
         "**Step 3 — Get paid in credits**\n"
         "Approved videos land instantly (✅) or after a staff look (🕵️). Then:\n"
         "• `.creator progress` — credits, tier, gold, this week's missions\n"
-        "• `.creator shop` — rewards · `.creator buy <1-3>` to spend\n"
+        "• `.creator shop` — rewards · `.creator buy <1-7>` to spend "
+        "(`.creator buy gift @user` gifts a drop)\n"
         "• `.creator withdrawgold` — turn gold into in-game gold\n"
         "• `.creator leaderboard` — top creators this month\n\n"
         "**Something went wrong?**\n"
@@ -1948,25 +1994,72 @@ def find_redemption(g: dict, rid: str) -> dict | None:
     return g.get("redemptions", {}).get((rid or "").strip().upper())
 
 
+def _beneficiary_id(red: dict | None) -> str:
+    """Who actually receives the reward (the buyer, unless it was gifted)."""
+    if not red:
+        return ""
+    return str(red.get("recipient_id") or red.get("beneficiary_id")
+               or red.get("user_id") or "")
+
+
+def active_double_credit(g: dict, user_id) -> dict | None:
+    """The buyer's currently-active 2× voucher entry, if any."""
+    entry = (g.get("double_credit") or {}).get(str(user_id))
+    if entry and not entry.get("used_at"):
+        return entry
+    return None
+
+
 async def fulfill_redemption(guild, g: dict, red: dict | None, by=None) -> dict:
     if not red:
         return {"ok": False, "error": "Redemption not found."}
     if red.get("status") != "requested":
         return {"ok": False, "error": f"Already {red.get('status')}."}
+    # A 2× voucher can't stack: refuse to activate a second one while the
+    # first is still waiting for its next approved video.
+    if red.get("item") == "doublecredit" and active_double_credit(g, red.get("user_id")):
+        return {"ok": False,
+                "error": "That creator already has an active 2× Credits Voucher. "
+                         "Deliver this one after their next approved video uses it."}
     red["status"] = "fulfilled"
     red["fulfilled_by"] = str(getattr(by, "id", by) or "")
     red["fulfilled_at"] = iso_now()
+    if red.get("item") == "doublecredit":
+        g.setdefault("double_credit", {})[str(red.get("user_id"))] = {
+            "order_id": red.get("id"), "activated_at": now_ts(),
+            "activated_at_iso": iso_now(), "used_at": None,
+        }
     save()
     user = None
-    if guild is not None:
+    dm_id = _beneficiary_id(red)
+    if guild is not None and dm_id:
         try:
-            user = guild.get_member(int(red.get("user_id") or 0))
+            user = guild.get_member(int(dm_id))
         except (TypeError, ValueError):
             user = None
     if user is not None:
+        if red.get("item") == "gift":
+            text = (f"🎁 Your gifted Mystery Cosmetic Drop was delivered! "
+                    f"You got **{red.get('cosmetic') or red.get('wheel_prize')}**. "
+                    f"Check in-game. (Request `{red.get('id')}`)")
+        elif red.get("item") == "gold":
+            text = (f"🪙 Your reward **Extra Gold** was delivered: "
+                    f"**{fmt_int(red.get('gold_amount') or 100)} Gold**. "
+                    f"Check in-game. (Request `{red.get('id')}`)")
+        elif red.get("item") == "doublecredit":
+            text = ("✨ Your **2× Credits Voucher** is active! Your next "
+                    "approved video earns double credits. "
+                    f"(Request `{red.get('id')}`)")
+        elif red.get("item") == "reroll":
+            text = (f"🎲 Your Reroll Token was applied: "
+                    f"**{red.get('old_cosmetic')}** → **{red.get('cosmetic')}**. "
+                    f"Staff deliver it in-game by <t:{int(red.get('delivery_due_at') or 0)}:R>. "
+                    f"(Request `{red.get('id')}`)")
+        else:
+            text = (f"Your reward **{red.get('name')}** was delivered. "
+                    f"Check in-game. (Request `{red.get('id')}`)")
         try:
-            await user.send(f"Your reward **{red.get('name')}** was delivered. "
-                            f"Check in-game. (Request `{red.get('id')}`)")
+            await user.send(text)
         except (discord.Forbidden, discord.HTTPException):
             pass
     return {"ok": True, "redemption": red}
@@ -1977,6 +2070,20 @@ async def refund_redemption(guild, g: dict, red: dict | None, by=None) -> dict:
         return {"ok": False, "error": "Redemption not found."}
     if red.get("status") != "requested":
         return {"ok": False, "error": f"Already {red.get('status')}."}
+    # Refunding a reroll (before the drop itself is delivered) puts the
+    # original cosmetic and its original deadline back on the drop order.
+    if red.get("item") == "reroll" and red.get("target_order_id"):
+        target = (g.get("redemptions") or {}).get(red["target_order_id"])
+        if (target and target.get("status") == "requested"
+                and target.get("rerolled_by_order") == red.get("id")):
+            if target.get("prev_cosmetic"):
+                target["cosmetic"] = target["prev_cosmetic"]
+                target["wheel_prize"] = target["prev_cosmetic"]
+            if target.get("prev_due_at"):
+                target["cosmetic_due_at"] = target["prev_due_at"]
+                target["delivery_due_at"] = target["prev_due_at"]
+            target["rerolled"] = False
+            target["rerolled_by_order"] = None
     red["status"] = "refunded"
     red["refunded_by"] = str(getattr(by, "id", by) or "")
     red["refunded_at"] = iso_now()
@@ -2138,7 +2245,7 @@ class ShopBuyView(discord.ui.View):
         await self._buy_item(interaction, "cash")
 
     @discord.ui.button(
-        label="Buy: Cosmetic crate — 400 credits",
+        label="Buy: Mystery Cosmetic Drop — 400 credits",
         style=discord.ButtonStyle.primary,
         custom_id="creator:shop:buy:wheel",
     )
@@ -2153,71 +2260,84 @@ class ShopBuyView(discord.ui.View):
     async def doublexp_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._buy_item(interaction, "doublexp")
 
-    async def _buy_item(self, interaction: discord.Interaction, key: str) -> None:
-        g = gdata(interaction.guild_id)
+    @discord.ui.button(
+        label="Buy: Extra Gold — 300 credits",
+        style=discord.ButtonStyle.primary,
+        custom_id="creator:shop:buy:gold",
+    )
+    async def gold_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._buy_item(interaction, "gold")
+
+    @discord.ui.button(
+        label="Buy: Gift a Drop — 450 credits",
+        style=discord.ButtonStyle.primary,
+        custom_id="creator:shop:buy:gift",
+    )
+    async def gift_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(CreatorGiftModal())
+
+    @discord.ui.button(
+        label="Buy: Reroll Token — 150 credits",
+        style=discord.ButtonStyle.primary,
+        custom_id="creator:shop:buy:reroll",
+    )
+    async def reroll_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._buy_item(interaction, "reroll")
+
+    @discord.ui.button(
+        label="Buy: 2× Credits Voucher — 600 credits",
+        style=discord.ButtonStyle.primary,
+        custom_id="creator:shop:buy:doublecredit",
+    )
+    async def doublecredit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._buy_item(interaction, "doublecredit")
+
+    async def _buy_item(self, interaction: discord.Interaction, key: str,
+                        recipient=None) -> None:
         member = interaction.user
         if member is None or not hasattr(member, "id") or getattr(member, "bot", False):
             await interaction.response.send_message(
                 "This can only be used by server members.", ephemeral=True)
             return
-
-        item = find_item(key)
-        if not item:
-            await interaction.response.send_message("Unknown reward.", ephemeral=True)
-            return
-
-        bal = credits(g, member.id)
-        if bal < item["price"]:
+        res = await redeem(interaction.guild, member, key, recipient=recipient)
+        if not res.get("ok"):
             await interaction.response.send_message(
-                f"Not enough credits ({fmt_int(bal)}/{item['price']}).", ephemeral=True)
+                res.get("error") or "Could not buy that reward.", ephemeral=True)
             return
-
-        rid = new_id("RD-")
-        remaining = add_credits(g, member.id, -item["price"],
-                                f"buy {item['name']} ({rid})")
-        red = {"id": rid, "user_id": str(member.id), "item": item["id"],
-               "name": item["name"], "price": item["price"], "status": "requested",
-               "remaining_after": remaining, "owner_notified": False,
-               "created_at": now_ts(), "created_at_iso": iso_now()}
-        if item["id"] == "wheel":
-            prize = roll_wheel()
-            red["wheel_tier"] = prize["tier"]
-            red["wheel_prize"] = prize["label"]
-        g["redemptions"][rid] = red
-
-        # Build delivery embed for the owner
-        extra = ""
-        if red.get("wheel_tier"):
-            extra = f"\nWheel roll: **{red['wheel_tier']}** — grant a {red['wheel_prize']}."
-
-        em = bm.ui.embed(
-            f"🛍️ New purchase — {item['name']}",
-            f"Buyer: {member.mention}\nItem: **{item['name']}**\n"
-            f"Cost: **{fmt_int(item['price'])} credits**\n"
-            f"Balance left: **{fmt_int(remaining)} credits**\n"
-            f"Request: `{rid}`{extra}\n\n"
-            "Deliver it in-game, then press **Delivered**. "
-            "Use **Refund** to return the credits.",
-            "warning", footer="Wigglesworth • creator rewards • owner action")
-
-        # Ping the owner and remember which card belongs to which order. Without
-        # this mapping the Delivered/Refund buttons report "Redemption not found".
-        msg = await _notify_owner(
-            interaction.guild,
-            f"New creator purchase from {member.mention} needs delivery.",
-            embed=em,
-            view=RedeemView())
-        if msg is not None:
-            red["message_id"] = msg.id
-            red["owner_notified"] = True
-            g.setdefault("by_redeem_message", {})[str(msg.id)] = rid
-        save()
-
-        # Confirm to the buyer in the channel (visible to all)
+        g = gdata(interaction.guild_id)
+        red = (g.get("redemptions") or {}).get(res["id"]) or {}
         await interaction.response.send_message(
-            f"Bought **{item['name']}** for {fmt_int(item['price'])} credits — "
-            f"request `{rid}`. Balance left: {fmt_int(remaining)} credits. "
-            "Staff will follow up to deliver it.", mention_author=False)
+            public_purchase_text(member, red, res.get("balance")),
+            mention_author=False)
+
+
+class CreatorGiftModal(discord.ui.Modal, title="Gift a Mystery Drop"):
+    """Ask who the gifted drop is for, then run the normal gift purchase."""
+
+    recipient_input = discord.ui.TextInput(
+        label="Who is it for? (mention or user ID)",
+        placeholder="@Username  ·  or paste their user ID",
+        min_length=2, max_length=100, required=True)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "Use this inside the server.", ephemeral=True)
+            return
+        raw = str(self.recipient_input.value or "").strip()
+        m = re.search(r"<@!?(\d+)>", raw) or re.search(r"\b\d{17,20}\b", raw)
+        recipient = None
+        if m:
+            try:
+                recipient = interaction.guild.get_member(int(m.group(1)))
+            except (TypeError, ValueError, AttributeError):
+                recipient = None
+        if recipient is None:
+            await interaction.response.send_message(
+                "I couldn't find that member here. Mention them (like @Username) "
+                "or paste their user ID, then try again.", ephemeral=True)
+            return
+        await ShopBuyView()._buy_item(interaction, "gift", recipient=recipient)
 
 
 class CreatorLinkModal(discord.ui.Modal, title="Link your channel"):
@@ -2368,9 +2488,21 @@ async def approve_submission(guild, sub: dict, staff: discord.abc.User, source="
         "credits": copy.deepcopy(g.get("credits", {})),
         "ledger": copy.deepcopy(g.get("ledger", [])),
         "missions": copy.deepcopy(g.get("missions", {})),
+        "double_credit": copy.deepcopy(g.get("double_credit", {})),
     }
     amount = credits_for(g, sub["user_id"], (sub.get("checks") or {}).get("duration_s"),
                          commit=True)
+    # An active 2× Credits Voucher doubles this approval exactly once. It is
+    # consumed here (and only here — never by a preview) and restored by the
+    # snapshot rollback if the save below fails.
+    voucher = active_double_credit(g, sub["user_id"])
+    if voucher:
+        before_voucher = amount["total"]
+        amount["total"] = amount["total"] * 2
+        amount.setdefault("notes", []).append("2× Credits Voucher (doubled)")
+        sub["double_credit_bonus"] = before_voucher
+        sub["double_credit_order_id"] = voucher.get("order_id")
+        (g.get("double_credit") or {}).pop(str(sub["user_id"]), None)
     sub["status"] = "approved"
     sub["decided_by"] = str(staff.id)
     sub["decided_at"] = now_ts()
@@ -2384,10 +2516,13 @@ async def approve_submission(guild, sub: dict, staff: discord.abc.User, source="
     if amount["mission"]:
         sub["mission_bonus"] = amount["mission"]
         sub["mission_notes"] = amount["notes"]
+    if voucher:
+        sub["credit_notes"] = amount["notes"]
     if not save():
         g["credits"] = snapshot["credits"]
         g["ledger"] = snapshot["ledger"]
         g["missions"] = snapshot["missions"]
+        g["double_credit"] = snapshot["double_credit"]
         sub.clear()
         sub.update(snapshot["sub"])
         sub["status"] = "needs_review"
@@ -2608,10 +2743,21 @@ def shop_embed(g: dict | None = None, member=None) -> discord.Embed:
                      footer="Wigglesworth • creator rewards • .creator shop")
     em.add_field(name="How to buy",
                  value="`.creator buy 1` (or `.creator buy cash`). Credits are taken "
-                       "immediately and the owner is pinged to deliver in-game.",
+                       "immediately and the owner is pinged to deliver in-game. "
+                       "Gift a drop with `.creator buy gift @user`.",
                  inline=False)
-    odds = " · ".join(f"{p['tier']} {p['chance']}%" for p in WHEEL_PRIZES)
-    em.add_field(name="Wheel odds", value=odds + "\nEvery spin is a cosmetic crate.", inline=False)
+    em.add_field(name="Mystery Cosmetic Drop",
+                 value="400 credits · a random cosmetic is picked instantly and "
+                       "shown to you · delivered in-game within 12 hours. "
+                       "Every cosmetic in the pool has an equal chance.",
+                 inline=False)
+    em.add_field(name="Gift, reroll & boosts",
+                 value="**Gift a Drop** (450) sends a mystery cosmetic to another "
+                       "creator · **Reroll Token** (150) swaps your pending drop's "
+                       "cosmetic once · **Extra Gold** (300) = 100 Gold · "
+                       "**2× Credits Voucher** (600) doubles your next approved video. "
+                       "Staff handle all of these within 12 hours.",
+                 inline=False)
     em.add_field(name="Double XP weekends",
                  value="Buy any time; staff schedules and announces the next weekend.",
                  inline=False)
@@ -2619,15 +2765,126 @@ def shop_embed(g: dict | None = None, member=None) -> discord.Embed:
 
 
 def roll_wheel(rng=None) -> dict:
-    """Pick a cosmetic tier using the published weights."""
+    """Pick a real cosmetic from the pool at equal chance (option 1A).
+
+    Kept under the old name for compatibility with older code/tests. The tick
+    is cosmetic-only now: there is no physical wheel for the buyer to spin.
+    """
     rng = rng or random
-    roll = rng.uniform(0, 100)
-    upto = 0
-    for prize in WHEEL_PRIZES:
-        upto += prize["chance"]
-        if roll < upto:
-            return prize
-    return WHEEL_PRIZES[-1]
+    return {"tier": "", "label": rng.choice(COSMETIC_POOL)}
+
+
+def _due_ts(red: dict) -> int:
+    if not red:
+        return 0
+    try:
+        return int(red.get("delivery_due_at") or red.get("cosmetic_due_at") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def delivery_due_text(red: dict, now: float | None = None) -> str:
+    """12-hour delivery deadline line for any staff-delivered reward."""
+    if not red or red.get("item") not in DELIVERY_ITEMS:
+        return ""
+    due = _due_ts(red)
+    if not due:
+        return ""
+    current = now_ts() if now is None else now
+    if red.get("status") == "requested" and current > due:
+        return f"Due <t:{due}:R> — **OVERDUE, deliver now**"
+    verb = "activate" if red.get("item") == "doublecredit" else "deliver in-game"
+    return f"Staff {verb} by <t:{due}:R>"
+
+
+def cosmetic_due_text(red: dict, now: float | None = None) -> str:
+    """Delivery deadline line for a mystery cosmetic order (option 3A).
+
+    Kept for compatibility: applies to drops (wheel) and gifted drops.
+    """
+    if not red or red.get("item") not in ("wheel", "gift"):
+        return ""
+    return delivery_due_text(red, now=now)
+
+
+def _cosmetic_extra(red: dict) -> str:
+    """Staff/order-card line naming the exact cosmetic won, if rolled."""
+    name = red.get("cosmetic") or red.get("wheel_prize") or ""
+    if red.get("item") not in ("wheel", "gift"):
+        return ""
+    due = cosmetic_due_text(red)
+    if name and red.get("wheel_tier") in ("", None):
+        # New-style order: an exact cosmetic name was rolled at purchase.
+        return f"\nCosmetic won: **{name}**" + (f" · {due}" if due else "")
+    if red.get("wheel_tier"):
+        # Legacy orders (before named cosmetics existed).
+        return f"\nCosmetic won: a {name} cosmetic." + (f" · {due}" if due else "")
+    return f"\nCosmetic won: **{name}**" + (f" · {due}" if due else "") if name else ""
+
+
+def _staff_extra(red: dict) -> str:
+    """Delivery instructions for the staff card, per reward type."""
+    item = red.get("item")
+    if item in ("wheel", "gift"):
+        extra = _cosmetic_extra(red)
+        if item == "gift" and red.get("recipient_id"):
+            extra += f"\nGift for: <@{red['recipient_id']}> (paid by <@{red.get('user_id')}>)"
+        return extra
+    due = delivery_due_text(red)
+    suffix = f" · {due}" if due else ""
+    if item == "gold":
+        return (f"\nDeliver **{fmt_int(red.get('gold_amount') or 100)} Gold** "
+                f"in-game to <@{red.get('user_id')}>{suffix}")
+    if item == "doublecredit":
+        return ("\nActivate this **2× Credits Voucher**: the buyer's next "
+                f"approved video earns double credits.{suffix}")
+    if item == "reroll":
+        due_ts = _due_ts(red)
+        return (f"\nReroll for drop `{red.get('target_order_id')}`: "
+                f"**{red.get('old_cosmetic')}** → **{red.get('cosmetic')}**"
+                + (f" · staff deliver the drop by <t:{due_ts}:R>" if due_ts else "")
+                + "\nPress **Delivered** to acknowledge — the drop itself is "
+                  "delivered on its own order.")
+    return ""
+
+
+def public_purchase_text(buyer, red: dict, balance=None) -> str:
+    """Exciting public announcement shared by the shop buttons and `.creator buy`."""
+    item_id = red.get("item")
+    name = red.get("name") or "reward"
+    rid = red.get("id") or ""
+    due = _due_ts(red)
+    due_txt = f"within 12 hours — by <t:{due}:R>" if due else "within 12 hours"
+    balance_txt = (f" Balance left: {fmt_int(balance)} credits."
+                   if balance is not None else "")
+    mention = getattr(buyer, "mention", None) or f"<@{red.get('user_id')}>"
+    if item_id == "wheel":
+        return (f"🎉 {mention} just got a **Mystery Cosmetic Drop**! "
+                f"🎁 You got **{red.get('cosmetic') or red.get('wheel_prize')}**! "
+                f"⏰ Staff deliver it in-game {due_txt}. "
+                f"(Request `{rid}`){balance_txt}")
+    if item_id == "gift":
+        return (f"🎉 {mention} just **gifted a Mystery Cosmetic Drop** to "
+                f"<@{red.get('recipient_id')}>! "
+                f"🎁 They got **{red.get('cosmetic') or red.get('wheel_prize')}**! "
+                f"⏰ Staff deliver it in-game {due_txt}. "
+                f"(Request `{rid}`){balance_txt}")
+    if item_id == "reroll":
+        return (f"🎉 {mention} used a **Reroll Token**! "
+                f"🎲 **{red.get('old_cosmetic')}** → **{red.get('cosmetic')}**! "
+                f"⏰ Staff deliver it in-game {due_txt}. "
+                f"(Request `{rid}`){balance_txt}")
+    if item_id == "gold":
+        return (f"🎉 {mention} just bought **{name}**! "
+                f"🪙 That's **{fmt_int(red.get('gold_amount') or 100)} Gold**! "
+                f"⏰ Staff deliver it in-game {due_txt}. "
+                f"(Request `{rid}`){balance_txt}")
+    if item_id == "doublecredit":
+        return (f"🎉 {mention} just bought a **2× Credits Voucher**! "
+                f"✨ Staff activate it {due_txt} — then your next approved "
+                f"video earns **double credits**! (Request `{rid}`){balance_txt}")
+    return (f"Bought **{name}** for {fmt_int(red.get('price') or 0)} credits — "
+            f"request `{rid}`.{balance_txt} Staff will follow up to deliver it.")
 
 
 def find_item(key: str) -> dict | None:
@@ -2641,16 +2898,155 @@ def find_item(key: str) -> dict | None:
         if item["id"] == k or item["name"].lower() == k:
             return item
     for item in REWARD_CATALOG:
+        if k in (item.get("aliases") or []):
+            return item
+    for item in REWARD_CATALOG:
         if k in item["id"] or k in item["name"].lower():
             return item
     return None
 
 
-async def redeem(guild, member: discord.Member, key: str) -> dict:
+def _resolve_recipient(guild, member, recipient):
+    """Resolve a gift recipient (member object, mention text, or user ID)."""
+    obj = recipient if hasattr(recipient, "id") else None
+    rid = getattr(recipient, "id", None)
+    if rid is None and recipient is not None:
+        m = re.search(r"<@!?(\d+)>", str(recipient)) or re.search(r"\b(\d{5,20})\b", str(recipient))
+        if m:
+            rid = int(m.group(1))
+    if rid is None:
+        return None, ("Gift a Drop needs someone to gift it to — use "
+                      "`.creator buy gift @user`.")
+    resolved = obj
+    try:
+        found = guild.get_member(int(rid)) if guild is not None else None
+    except (TypeError, ValueError, AttributeError):
+        found = None
+    if found is not None:
+        resolved = found
+    if resolved is None:
+        return None, "I couldn't find that person in this server. Mention them with @, then try again."
+    if int(resolved.id) == int(member.id):
+        return None, "You can't gift a drop to yourself — pick another creator."
+    if getattr(resolved, "bot", False):
+        return None, "You can't gift a drop to a bot."
+    return resolved, ""
+
+
+async def _try_update_reroll_card(guild, g: dict, target: dict, old: str, new: str) -> None:
+    """Best-effort: swap the cosmetic name on the drop's staff delivery card."""
+    mid = target.get("message_id")
+    if not mid:
+        return
+    try:
+        ch = await _channel(guild, "review_channel")
+        if ch is None:
+            return
+        msg = await ch.fetch_message(int(mid))
+        if not getattr(msg, "embeds", None):
+            return
+        old_em = msg.embeds[0]
+        desc = (old_em.description or "").replace(old, new, 1) if old else (old_em.description or "")
+        em = discord.Embed(title=old_em.title, description=desc, color=old_em.color)
+        for f in old_em.fields:
+            em.add_field(name=f.name, value=f.value, inline=f.inline)
+        if old_em.footer and old_em.footer.text:
+            em.set_footer(text=old_em.footer.text)
+        await msg.edit(embed=em)
+    except Exception:  # noqa: BLE001 - cosmetic card refresh is best-effort
+        pass
+
+
+async def _redeem_reroll(guild, g: dict, member, item: dict, rng=None) -> dict:
+    targets = [r for r in g["redemptions"].values()
+               if r.get("item") in ("wheel", "gift")
+               and r.get("status") == "requested"
+               and _beneficiary_id(r) == str(member.id)]
+    if not targets:
+        return {"ok": False, "error": "You have no pending Mystery Drop to reroll. "
+                                       "Buy a Mystery Cosmetic Drop first."}
+    target = max(targets, key=lambda r: r.get("created_at") or 0)
+    if target.get("rerolled"):
+        return {"ok": False, "error": "That drop was already rerolled once — "
+                                       "each drop gets one reroll."}
+    bal = credits(g, member.id)
+    if bal < item["price"]:
+        return {"ok": False, "error": f"Not enough credits ({fmt_int(bal)}/{item['price']}). "
+                                      "Post another video or buy a cheaper reward."}
+    old = target.get("cosmetic") or target.get("wheel_prize") or ""
+    new = ""
+    for _ in range(12):
+        candidate = roll_wheel(rng)["label"]
+        new = candidate
+        if candidate != old:
+            break
+    rid = "RD-" + uuid.uuid4().hex[:6].upper()
+    now = now_ts()
+    remaining = add_credits(g, member.id, -item["price"],
+                            f"buy {item['name']} ({rid})")
+    prev_due = _due_ts(target)
+    target.setdefault("cosmetic_history", []).append(
+        {"cosmetic": old, "rerolled_at": now, "reroll_order_id": rid})
+    target["prev_cosmetic"] = old
+    target["prev_due_at"] = prev_due or None
+    target["cosmetic"] = new
+    target["wheel_prize"] = new
+    target["wheel_tier"] = ""
+    fresh_due = int(now + DELIVERY_SECONDS)
+    target["cosmetic_due_at"] = fresh_due
+    target["delivery_due_at"] = fresh_due
+    target["rerolled"] = True
+    target["rerolled_by_order"] = rid
+    target["rerolled_at"] = now
+    red = {"id": rid, "user_id": str(member.id), "item": item["id"],
+           "name": item["name"], "price": item["price"], "status": "requested",
+           "remaining_after": remaining, "owner_notified": False,
+           "created_at": now, "created_at_iso": iso_now(),
+           "beneficiary_id": str(member.id), "target_order_id": target.get("id"),
+           "old_cosmetic": old, "cosmetic": new, "wheel_prize": new,
+           "cosmetic_due_at": fresh_due, "delivery_due_at": fresh_due}
+    g["redemptions"][rid] = red
+    extra = _staff_extra(red)
+    em = bm.ui.embed(
+        f"🎲 New purchase — {item['name']}",
+        f"Buyer: {member.mention}\nItem: **{item['name']}**\n"
+        f"Cost: **{fmt_int(item['price'])} credits**\n"
+        f"Balance left: **{fmt_int(remaining)} credits**\n"
+        f"Request: `{rid}`{extra}\n\n"
+        "Press **Delivered** to acknowledge the reroll. "
+        "Use **Refund** to return the credits and restore the original cosmetic.",
+        "warning", footer="Wigglesworth • creator rewards • owner action")
+    msg = await _notify_owner(
+        guild, f"New creator purchase from {member.mention} needs delivery.",
+        embed=em, view=RedeemView())
+    if msg is not None:
+        red["message_id"] = msg.id
+        red["owner_notified"] = True
+        g.setdefault("by_redeem_message", {})[str(msg.id)] = rid
+    await _try_update_reroll_card(guild, g, target, old, new)
+    save()
+    return {"ok": True, "id": rid, "item": item, "cosmetic": new,
+            "old_cosmetic": old, "target_id": target.get("id"),
+            "due_at": fresh_due, "balance": remaining,
+            "owner_notified": red["owner_notified"], "redemption": red}
+
+
+async def redeem(guild, member: discord.Member, key: str, recipient=None,
+                 rng=None) -> dict:
     g = gdata(guild.id)
     item = find_item(key)
     if not item:
         return {"ok": False, "error": "Unknown reward. Use `.creator shop`."}
+    recip = None
+    if item["id"] == "gift":
+        recip, err = _resolve_recipient(guild, member, recipient)
+        if err:
+            return {"ok": False, "error": err}
+    if item["id"] == "reroll":
+        return await _redeem_reroll(guild, g, member, item, rng=rng)
+    if item["id"] == "doublecredit" and active_double_credit(g, member.id):
+        return {"ok": False, "error": "You already have an active 2× Credits Voucher. "
+                                       "It applies to your next approved video first."}
     bal = credits(g, member.id)
     if bal < item["price"]:
         return {"ok": False, "error": f"Not enough credits ({fmt_int(bal)}/{item['price']}). "
@@ -2663,19 +3059,29 @@ async def redeem(guild, member: discord.Member, key: str) -> dict:
     rid = "RD-" + uuid.uuid4().hex[:6].upper()
     remaining = add_credits(g, member.id, -item["price"],
                             f"buy {item['name']} ({rid})")
+    created = now_ts()
     red = {"id": rid, "user_id": str(member.id), "item": item["id"],
            "name": item["name"], "price": item["price"], "status": "requested",
            "remaining_after": remaining, "owner_notified": False,
-           "created_at": now_ts(), "created_at_iso": iso_now()}
-    if item["id"] == "wheel":
-        prize = roll_wheel()
+           "created_at": created, "created_at_iso": iso_now()}
+    if item["id"] in DELIVERY_ITEMS:
+        due = int(created + DELIVERY_SECONDS)
+        red["delivery_due_at"] = due
+        red["beneficiary_id"] = str(recip.id) if recip is not None else str(member.id)
+    if item["id"] in ("wheel", "gift"):
+        prize = roll_wheel(rng)
+        red["cosmetic"] = prize["label"]
         red["wheel_tier"] = prize["tier"]
         red["wheel_prize"] = prize["label"]
+        red["cosmetic_due_at"] = int(created + COSMETIC_DELIVERY_SECONDS)
+    if item["id"] == "gift":
+        red["recipient_id"] = str(recip.id)
+        red["gifted_by"] = str(member.id)
+    if item["id"] == "gold":
+        red["gold_amount"] = 100
     g["redemptions"][rid] = red
 
-    extra = ""
-    if red.get("wheel_tier"):
-        extra = f"\nWheel roll: **{red['wheel_tier']}** — grant a {red['wheel_prize']}."
+    extra = _staff_extra(red)
     em = bm.ui.embed(
         f"🎁 New purchase — {item['name']}",
         f"Buyer: {member.mention}\nItem: **{item['name']}**\n"
@@ -2694,7 +3100,12 @@ async def redeem(guild, member: discord.Member, key: str) -> dict:
         g.setdefault("by_redeem_message", {})[str(msg.id)] = rid
     save()
     return {"ok": True, "id": rid, "item": item, "wheel": red.get("wheel_tier"),
-            "balance": remaining, "owner_notified": red["owner_notified"]}
+            "cosmetic": red.get("cosmetic") or red.get("wheel_prize"),
+            "gold_amount": red.get("gold_amount"),
+            "recipient_id": red.get("recipient_id"),
+            "due_at": _due_ts(red) or None,
+            "balance": remaining, "owner_notified": red["owner_notified"],
+            "redemption": red}
 
 
 def leaderboard_embed(guild, g: dict) -> discord.Embed:
@@ -2796,7 +3207,7 @@ Your server may have a **creator command channel** — if a command here points 
 `.creator unlink [platform]` — remove a saved link (or all of them)
 `.creator tutorial` — step-by-step guide with troubleshooting
 `.creator shop` — rewards and prices (Buy buttons work too)
-`.creator buy <1-3>` — spend credits on a reward (owner gets pinged)
+`.creator buy <1-7>` — spend credits on a reward (owner gets pinged); `.creator buy gift @user` gifts a drop
 `.creator withdrawgold` — button + text box for the gold you want in-game
 `.creator withdrawgold status|modify <amount>|cancel` — change or cancel before acceptance
 `.creator leaderboard` — top creators this month
@@ -3130,22 +3541,40 @@ async def cmd_creator(ctx, *, args: str = "") -> None:
         if not isinstance(ctx.author, discord.Member):
             return
         if not rest:
-            await ctx.reply("Usage: `.creator buy <number>` — see `.creator shop`.",
+            await ctx.reply("Usage: `.creator buy <1-7>` — see `.creator shop`. "
+                            "Gift a drop with `.creator buy gift @user`.",
                             mention_author=False)
             return
         if not has_creator_role(ctx.author, g) and not is_staff(ctx.author):
             await ctx.reply("Only Content Creators can buy rewards.", mention_author=False)
             return
-        res = await redeem(ctx.guild, ctx.author, rest.split()[0])
+        key = rest.split()[0]
+        recipient = None
+        found = find_item(key)
+        if found and found["id"] == "gift":
+            mentions = [m for m in (getattr(ctx.message, "mentions", None) or [])
+                        if getattr(m, "id", None) != ctx.author.id]
+            if mentions:
+                recipient = mentions[0]
+            else:
+                m = re.search(r"<@!?(\d+)>", rest) or re.search(r"\b\d{17,20}\b", rest)
+                if m:
+                    try:
+                        recipient = ctx.guild.get_member(int(m.group(1)))
+                    except (TypeError, ValueError, AttributeError):
+                        recipient = None
+            if recipient is None:
+                await ctx.reply("Gift a Drop needs someone to gift it to — use "
+                                "`.creator buy gift @user`.", mention_author=False)
+                return
+        res = await redeem(ctx.guild, ctx.author, key, recipient=recipient)
         if res.get("ok"):
-            wheel = f" Wheel rolled: **{res['wheel']}**." if res.get("wheel") else ""
+            red = res.get("redemption") or (g.get("redemptions") or {}).get(res["id"]) or {}
             ping = ("Owner has been pinged to deliver it."
                     if res.get("owner_notified") else
                     "Staff will follow up to deliver it.")
             await ctx.reply(
-                f"Bought **{res['item']['name']}** for {fmt_int(res['item']['price'])} credits "
-                f"— request `{res['id']}`.{wheel}\n"
-                f"**Balance left:** {fmt_int(res.get('balance'))} credits. {ping}",
+                f"{public_purchase_text(ctx.author, red, res.get('balance'))}\n{ping}",
                 mention_author=False)
         else:
             await ctx.reply(res.get("error") or "Could not buy that reward.",
@@ -3454,9 +3883,23 @@ async def cmd_creator(ctx, *, args: str = "") -> None:
         if not rows:
             await ctx.reply("No shop purchases yet.", mention_author=False)
             return
-        lines = [f"`{r.get('id')}` <@{r.get('user_id')}> — **{r.get('name')}** — "
-                 f"{r.get('status')} — {fmt_int(r.get('price'))} credits"
-                 for r in rows]
+        lines = []
+        for r in rows:
+            line = (f"`{r.get('id')}` <@{r.get('user_id')}> — **{r.get('name')}** — "
+                    f"{r.get('status')} — {fmt_int(r.get('price'))} credits")
+            if r.get("item") == "gift" and r.get("recipient_id"):
+                line += f" → <@{r.get('recipient_id')}>"
+            won = r.get("cosmetic") or r.get("wheel_prize") or ""
+            if r.get("item") in ("wheel", "gift") and won:
+                line += f" · 🎁 **{won}**"
+            if r.get("item") == "reroll" and won:
+                line += f" · 🎲 **{r.get('old_cosmetic')}** → **{won}**"
+            if r.get("item") == "gold":
+                line += f" · 🪙 **{fmt_int(r.get('gold_amount') or 100)} Gold**"
+            due = delivery_due_text(r)
+            if due:
+                line += f" · {due}"
+            lines.append(line)
         em = bm.ui.embed("🛍️ Creator orders", "\n".join(lines), "info",
                          footer="Wigglesworth • creator rewards • .creator orders")
         await ctx.reply(embed=em, mention_author=False)

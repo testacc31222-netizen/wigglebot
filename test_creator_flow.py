@@ -374,23 +374,171 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Creator shop", shop.title)
         self.assertIn("In-game cash bundle", shop.description)
         self.assertIn("Double XP weekend", shop.description)
-        self.assertIn("Wheel odds", "\n".join(f.name for f in shop.fields))
+        self.assertIn("Mystery Cosmetic Drop", shop.description)
+        self.assertIn("Mystery Cosmetic Drop",
+                      "\n".join(f.name for f in shop.fields))
         board = creator.leaderboard_embed(self.guild, g)
         self.assertIn("leaderboard", board.title)
 
-    async def test_wheel_redeem_rolls_a_tier_and_flags_it_for_staff(self):
+    async def test_wheel_redeem_rolls_a_named_cosmetic_and_flags_it_for_staff(self):
         g = creator.gdata(self.guild.id)
         creator.add_credits(g, self.member.id, 500, "test grant")
         creator.save()
         res = await creator.redeem(self.guild, self.member, "wheel")
         self.assertTrue(res["ok"])
-        self.assertIn(res["wheel"], {"Common", "Rare", "Limited"})
+        self.assertIn(res["cosmetic"], creator.COSMETIC_POOL)
+        self.assertEqual(res["item"]["name"], "Mystery Cosmetic Drop")
         g = creator.gdata(self.guild.id)
         self.assertEqual(creator.credits(g, self.member.id), 100)
         red = g["redemptions"][res["id"]]
-        self.assertEqual(red["wheel_tier"], res["wheel"])
+        self.assertEqual(red["cosmetic"], res["cosmetic"])
+        self.assertEqual(red["wheel_prize"], res["cosmetic"])
+        self.assertGreater(red["cosmetic_due_at"], red["created_at"])
+        self.assertEqual(red["cosmetic_due_at"] - int(red["created_at"]),
+                         creator.COSMETIC_DELIVERY_SECONDS)
         card = self.guild.channels["review"].sent[-1]
-        self.assertIn("Wheel roll", card.embed.description)
+        self.assertIn("Cosmetic won", card.embed.description)
+        self.assertIn(res["cosmetic"], card.embed.description)
+        self.assertIn("<t:", card.embed.description)
+
+    async def test_extra_gold_redeem(self):
+        g = creator.gdata(self.guild.id)
+        creator.add_credits(g, self.member.id, 1000, "test grant")
+        creator.save()
+        res = await creator.redeem(self.guild, self.member, "gold")
+        self.assertTrue(res["ok"], res)
+        red = res["redemption"]
+        self.assertEqual(red["gold_amount"], 100)
+        self.assertEqual(red["delivery_due_at"] - int(red["created_at"]),
+                         creator.DELIVERY_SECONDS)
+        text = creator.public_purchase_text(self.member, red, res["balance"])
+        self.assertIn("Extra Gold", text)
+        self.assertIn("100 Gold", text)
+        self.assertIn("12 hours", text)
+        self.assertIn("<t:", text)
+        card = self.guild.channels["review"].sent[-1]
+        self.assertIn("100 Gold", card.embed.description)
+
+    async def test_gift_drop_redeem_and_fulfill_dms_recipient(self):
+        other = FakeMember(9, "Friend")
+        other.guild = self.guild
+        self.guild.members[9] = other
+        g = creator.gdata(self.guild.id)
+        creator.add_credits(g, self.member.id, 1000, "test grant")
+        creator.save()
+        res = await creator.redeem(self.guild, self.member, "gift", recipient=other)
+        self.assertTrue(res["ok"], res)
+        red = res["redemption"]
+        self.assertEqual(red["user_id"], str(self.member.id))
+        self.assertEqual(red["recipient_id"], "9")
+        self.assertIn(red["cosmetic"], creator.COSMETIC_POOL)
+        text = creator.public_purchase_text(self.member, red, res["balance"])
+        self.assertIn("gifted a Mystery Cosmetic Drop", text)
+        self.assertIn(red["cosmetic"], text)
+        self.assertIn("12 hours", text)
+        self.assertIn("<t:", text)
+        done = await creator.fulfill_redemption(self.guild, g, red, self.staff)
+        self.assertTrue(done["ok"])
+        self.assertTrue(other.dms)
+        self.assertIn(red["cosmetic"], other.dms[-1])
+        self.assertIn("delivered", other.dms[-1])
+        # Self-gifting is rejected.
+        selfish = await creator.redeem(self.guild, self.member, "gift",
+                                       recipient=self.member)
+        self.assertFalse(selfish["ok"])
+        self.assertIn("yourself", selfish["error"])
+
+    async def test_reroll_swaps_cosmetic_resets_deadline_and_restores_on_refund(self):
+        g = creator.gdata(self.guild.id)
+        creator.add_credits(g, self.member.id, 3000, "test grant")
+        creator.save()
+        labels = iter([creator.COSMETIC_POOL[0], creator.COSMETIC_POOL[1]])
+        orig_roll = creator.roll_wheel
+        creator.roll_wheel = lambda rng=None: {"tier": "", "label": next(labels)}
+        try:
+            first = await creator.redeem(self.guild, self.member, "wheel")
+            self.assertTrue(first["ok"], first)
+            first_red = first["redemption"]
+            self.assertEqual(first_red["cosmetic"], creator.COSMETIC_POOL[0])
+            # No pending-drop reroll for someone else.
+            other = FakeMember(9, "Friend")
+            other.guild = self.guild
+            self.guild.members[9] = other
+            creator.add_credits(g, other.id, 500, "test grant")
+            none_res = await creator.redeem(self.guild, other, "reroll")
+            self.assertFalse(none_res["ok"])
+            self.assertIn("no pending", none_res["error"].lower())
+            res = await creator.redeem(self.guild, self.member, "reroll")
+        finally:
+            creator.roll_wheel = orig_roll
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["old_cosmetic"], creator.COSMETIC_POOL[0])
+        self.assertEqual(res["cosmetic"], creator.COSMETIC_POOL[1])
+        self.assertEqual(first_red["cosmetic"], creator.COSMETIC_POOL[1])
+        self.assertTrue(first_red["rerolled"])
+        self.assertEqual(first_red["cosmetic_history"][0]["cosmetic"],
+                         creator.COSMETIC_POOL[0])
+        self.assertEqual(first_red["delivery_due_at"] - int(res["redemption"]["created_at"]),
+                         creator.DELIVERY_SECONDS)
+        text = creator.public_purchase_text(self.member, res["redemption"], res["balance"])
+        self.assertIn("Reroll Token", text)
+        self.assertIn("→", text)
+        self.assertIn("12 hours", text)
+        self.assertIn("<t:", text)
+        # A second reroll on the same drop is refused.
+        again = await creator.redeem(self.guild, self.member, "reroll")
+        self.assertFalse(again["ok"])
+        self.assertIn("already rerolled", again["error"])
+        # Refunding the reroll restores the original cosmetic + deadline.
+        back = await creator.refund_redemption(self.guild, g, res["redemption"], self.staff)
+        self.assertTrue(back["ok"])
+        self.assertEqual(first_red["cosmetic"], creator.COSMETIC_POOL[0])
+        self.assertFalse(first_red["rerolled"])
+        self.assertEqual(first_red["delivery_due_at"], first_red["prev_due_at"])
+
+    async def test_double_credit_voucher_doubles_next_approval_once(self):
+        g = creator.gdata(self.guild.id)
+        creator.add_credits(g, self.member.id, 2000, "test grant")
+        creator.save()
+        res = await creator.redeem(self.guild, self.member, "doublecredit")
+        self.assertTrue(res["ok"], res)
+        red = res["redemption"]
+        text = creator.public_purchase_text(self.member, red, res["balance"])
+        self.assertIn("2× Credits Voucher", text)
+        self.assertIn("12 hours", text)
+        self.assertIn("<t:", text)
+        done = await creator.fulfill_redemption(self.guild, g, red, self.staff)
+        self.assertTrue(done["ok"])
+        self.assertIsNotNone(creator.active_double_credit(g, self.member.id))
+        self.assertIn("active", self.member.dms[-1])
+        # Can't buy/activate a second while one is active.
+        blocked = await creator.redeem(self.guild, self.member, "doublecredit")
+        self.assertFalse(blocked["ok"])
+        self.assertIn("active", blocked["error"])
+
+        def make_sub(sid):
+            sub = {"id": sid, "user_id": str(self.member.id), "status": "needs_review",
+                   "title": "vid", "platform": "youtube",
+                   "url": f"https://www.youtube.com/watch?v={sid}",
+                   "checks": {"duration_s": None}, "reasons": []}
+            g["submissions"][sid] = sub
+            return sub
+
+        before = creator.credits(g, self.member.id)
+        sub1 = make_sub("VC-VOUCH1")
+        ok1 = await creator.approve_submission(self.guild, sub1, self.staff, source="button")
+        self.assertTrue(ok1["ok"], ok1)
+        # 50 base + 25 first-video weekly mission = 75, doubled by the voucher.
+        self.assertEqual(sub1["credits"], 150)
+        self.assertEqual(sub1["double_credit_bonus"], 75)
+        self.assertEqual(creator.credits(g, self.member.id), before + 150)
+        self.assertIsNone(creator.active_double_credit(g, self.member.id))
+
+        sub2 = make_sub("VC-VOUCH2")
+        ok2 = await creator.approve_submission(self.guild, sub2, self.staff, source="button")
+        self.assertTrue(ok2["ok"], ok2)
+        self.assertEqual(sub2["credits"], 50)  # voucher consumed; no new mission bonus
+        self.assertNotIn("double_credit_bonus", sub2)
 
     async def test_duplicate_submission_is_rejected(self):
         async def fake_inspect(url, creator_doc, settings, session=None):

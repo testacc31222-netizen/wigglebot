@@ -115,35 +115,61 @@ class CreditTests(unittest.TestCase):
 
     def test_shop_items_are_unique_and_positive(self):
         ids = [i["id"] for i in creator.REWARD_CATALOG]
-        self.assertEqual(ids, ["cash", "wheel", "doublexp"])
+        self.assertEqual(ids, ["cash", "wheel", "doublexp", "gold", "gift",
+                               "reroll", "doublecredit"])
         self.assertEqual(len(ids), len(set(ids)))
         self.assertTrue(all(i["price"] > 0 for i in creator.REWARD_CATALOG))
         self.assertEqual(creator.find_item("cash")["price"], 250)
         self.assertEqual(creator.find_item("wheel")["price"], 400)
         self.assertEqual(creator.find_item("doublexp")["price"], 1500)
+        self.assertEqual(creator.find_item("gold")["price"], 300)
+        self.assertEqual(creator.find_item("gift")["price"], 450)
+        self.assertEqual(creator.find_item("reroll")["price"], 150)
+        self.assertEqual(creator.find_item("doublecredit")["price"], 600)
+        self.assertEqual(creator.find_item("voucher")["id"], "doublecredit")
         self.assertEqual(creator.find_item("1")["id"], "cash")
         self.assertEqual(creator.find_item("3")["id"], "doublexp")
+        self.assertEqual(creator.find_item("4")["id"], "gold")
+        self.assertEqual(creator.find_item("7")["id"], "doublecredit")
         self.assertIsNone(creator.find_item("0"))
         self.assertIsNone(creator.find_item("9"))
         self.assertIsNone(creator.find_item("nope"))
 
-    def test_wheel_weights_are_published_and_bounded(self):
-        self.assertEqual(sum(p["chance"] for p in creator.WHEEL_PRIZES), 100)
+    def test_mystery_cosmetic_pool_and_roll(self):
+        self.assertEqual(len(creator.COSMETIC_POOL), 98)
+        self.assertEqual(len(set(creator.COSMETIC_POOL)),
+                         len(creator.COSMETIC_POOL))
+        # Staff/admin-only items were deliberately left out of the pool.
+        for banned in ("Admin Badge", "Admin Tag", "Owner Tag",
+                       "Content Creator Tag", "Developer Tag",
+                       "Moderator Tag", "Review Hat", "Mod Staff",
+                       "Dayze Hat", "Dev Badge (real)", "BLNGHOST'",
+                       "Discord Booster Cosemtic", "Gold VIP Shirt",
+                       "Kick Hammer", "Admin Menu (PMA)",
+                       "Real owner badge"):
+            self.assertNotIn(banned, creator.COSMETIC_POOL)
 
         class Rng:
             def __init__(self, value):
                 self.value = value
 
-            def uniform(self, _a, _b):
-                return self.value
+            def choice(self, seq):
+                return seq[self.value % len(seq)]
 
-        self.assertEqual(creator.roll_wheel(Rng(0))["tier"], "Common")
-        self.assertEqual(creator.roll_wheel(Rng(59.9))["tier"], "Common")
-        self.assertEqual(creator.roll_wheel(Rng(60))["tier"], "Rare")
-        self.assertEqual(creator.roll_wheel(Rng(89.9))["tier"], "Rare")
-        self.assertEqual(creator.roll_wheel(Rng(90))["tier"], "Limited")
-        self.assertEqual(creator.roll_wheel(Rng(99.9))["tier"], "Limited")
-        self.assertEqual(creator.roll_wheel(Rng(100))["tier"], "Limited")
+        self.assertEqual(creator.roll_wheel(Rng(0))["label"],
+                         creator.COSMETIC_POOL[0])
+        self.assertEqual(creator.roll_wheel(Rng(1))["label"],
+                         creator.COSMETIC_POOL[1])
+        self.assertEqual(creator.roll_wheel(Rng(0))["tier"], "")
+
+    def test_cosmetic_due_text_flags_overdue(self):
+        red = {"item": "wheel", "status": "requested",
+               "cosmetic_due_at": 1000, "created_at": 0}
+        self.assertIn("OVERDUE", creator.cosmetic_due_text(red, now=1001))
+        self.assertNotIn("OVERDUE", creator.cosmetic_due_text(red, now=999))
+        self.assertEqual(creator.cosmetic_due_text(
+            {"item": "cash", "status": "requested", "cosmetic_due_at": 1},
+            now=9), "")
 
 
 class AllowanceTests(unittest.TestCase):

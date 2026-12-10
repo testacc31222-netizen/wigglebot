@@ -322,6 +322,7 @@ DEFAULT_GUILD_CONFIG = {
     "ticket_enabled": True,
     "ticket_channel_id": None,   # where ticket threads are created + panel is posted
     "ticket_staff_role_id": None,  # staff role added to new ticket threads
+    "ticket_opener_role_id": None,  # role ticket openers carry (granted thread-send)
     "ticket_log_channel_id": None,  # transcripts posted here on close
     # --- staff directory (custom team listing) ---
     "staffdir_channel_id": None,
@@ -4536,6 +4537,91 @@ def _ticket_invitees(guild, cfg: dict, opener, staff_role=None, staff_limit: int
     return out
 
 
+# Wigglesworth's opener ("everyone") role — granted thread-send on the ticket
+# channel so members added to a ticket can actually type in it. Resolved per
+# guild below, so it is simply ignored on any other server.
+_TICKET_KNOWN_OPENER_ROLE_ID = 1551097539804008585
+
+
+async def _maybe_await(value):
+    if hasattr(value, "__await__"):
+        await value
+    return value
+
+
+def _ticket_access_roles(guild, cfg: dict) -> list:
+    """Roles that must be able to SEND inside ticket threads."""
+    roles = []
+    seen = set()
+
+    def _add(role) -> None:
+        rid = getattr(role, "id", None)
+        if rid is not None and rid not in seen:
+            seen.add(rid)
+            roles.append(role)
+
+    get_role = getattr(guild, "get_role", None)
+    if callable(get_role):
+        for rid in (cfg.get("ticket_staff_role_id"),
+                    cfg.get("ticket_opener_role_id"),
+                    _TICKET_KNOWN_OPENER_ROLE_ID):
+            if rid:
+                try:
+                    _add(get_role(int(rid)))
+                except Exception:
+                    pass
+    _add(getattr(guild, "default_role", None))
+    return roles
+
+
+async def _ensure_ticket_thread_access(guild, thread, cfg: dict,
+                                       parent_channel=None) -> dict:
+    """Let ticket members actually TYPE in the thread.
+
+    Private threads inherit send permission from the parent channel. Ticket
+    panel channels are usually read-only (``send_messages`` denied for
+    @everyone), and without ``send_messages_in_threads`` everyone can view
+    the thread but nobody — opener or staff — can type in it. Grant thread
+    sending (not normal channel sending, so the panel stays read-only) to
+    @everyone, the staff role, and the opener role on the parent channel.
+    Visibility stays invite-only: private-thread membership still gates who
+    can see the thread at all.
+    """
+    result = {"roles": [], "channels": [], "errors": []}
+    parent = parent_channel or getattr(thread, "parent", None)
+    if parent is None and getattr(thread, "parent_id", None):
+        get_channel = getattr(guild, "get_channel", None)
+        if callable(get_channel):
+            parent = get_channel(thread.parent_id)
+    targets = []
+    if parent is not None:
+        targets.append(parent)
+        category = getattr(parent, "parent", None) or getattr(parent, "category", None)
+        if category is not None and getattr(parent, "permissions_synced", False):
+            targets.append(category)
+    roles = _ticket_access_roles(guild, cfg)
+    for target in targets:
+        set_permissions = getattr(target, "set_permissions", None)
+        if not callable(set_permissions):
+            continue
+        for role in roles:
+            try:
+                await _maybe_await(set_permissions(
+                    role, view_channel=True, send_messages_in_threads=True,
+                    read_message_history=True))
+                result["roles"].append(getattr(role, "id", None))
+                result["channels"].append(getattr(target, "id", None))
+            except Exception as exc:  # noqa: BLE001 - reported, never fatal
+                result["errors"].append(f"{target} / {role}: {exc}")
+    edit = getattr(thread, "edit", None)
+    if callable(edit):
+        try:
+            await _maybe_await(edit(locked=False, archived=False))
+        except Exception as exc:  # noqa: BLE001
+            result["errors"].append(f"thread unlock: {exc}")
+    return result
+
+
 async def _ticket_create(guild, user, subject: str, fallback_channel=None):
     cfg = get_config(guild.id)
     if not cfg.get("ticket_enabled", True):
@@ -4579,6 +4665,9 @@ async def _ticket_create(guild, user, subject: str, fallback_channel=None):
         except (discord.Forbidden, discord.HTTPException):
             failed.append(m)
     failed_priority = [m for m in failed if getattr(m, "id", None) in priority_ids]
+    # Make sure opener + staff can actually SEND in the thread (read-only
+    # panel channels otherwise leave everyone able to view but unable to type).
+    await _ensure_ticket_thread_access(guild, thread, cfg, parent_channel=ch)
     store["tickets"][f"{num:04d}"] = {
         "channel_id": thread.id, "owner_id": user.id, "subject": subject,
         "status": "open", "created": time.time(), "closed": None, "closer": None,
@@ -4751,13 +4840,20 @@ async def cmd_ticketsetup(ctx: commands.Context, *, args: str = "") -> None:
             f"{ch.mention} isn't a text channel — tickets need a text channel to "
             "open threads in."))
         return
+    opener_role = roles[1] if len(roles) > 1 else None
     update_config(
         ctx.guild.id,
         ticket_enabled=True,
         ticket_channel_id=ch.id,
         ticket_staff_role_id=role.id,
+        ticket_opener_role_id=(opener_role.id if opener_role is not None
+                               else get_config(ctx.guild.id).get("ticket_opener_role_id")),
         ticket_log_channel_id=logch.id if logch is not None else None,
     )
+    # Grant thread-send on the panel channel right away so the first new
+    # ticket is typeable without waiting for anything else.
+    await _ensure_ticket_thread_access(ctx.guild, ch, get_config(ctx.guild.id),
+                                       parent_channel=ch)
     await ctx.send(embed=ui.ok(
         f"Tickets set up in {ch.mention} with staff role {role.mention}."
         + (f" Transcripts go to {logch.mention}." if logch is not None else ""),
@@ -4817,6 +4913,7 @@ async def cmd_ticketadd(ctx: commands.Context, member: discord.Member | None = N
         return
     try:
         await ctx.channel.add_user(member)
+        await _ensure_ticket_thread_access(ctx.guild, ctx.channel, cfg)
         await ctx.send(embed=ui.ok(f"Added {member.mention} to this ticket.", "Ticket"))
     except (discord.Forbidden, discord.HTTPException) as exc:
         await ctx.send(embed=ui.err(f"Couldn't add them: {exc}"))
@@ -4863,7 +4960,76 @@ async def cmd_ticketjoin(ctx: commands.Context, number: str = "") -> None:
     except (discord.Forbidden, discord.HTTPException) as exc:
         await ctx.send(embed=ui.err(f"Couldn't add you to ticket #{key}: {exc}"))
         return
-    await ctx.send(embed=ui.ok(f"You're in ticket #{key}: {ch.mention}", "Ticket"))
+    fixed = await _ensure_ticket_thread_access(ctx.guild, ch, cfg)
+    note = ""
+    if fixed["errors"]:
+        note = "\nSome permissions couldn't be updated — check the bot can manage the ticket channel."
+    await ctx.send(embed=ui.ok(
+        f"You're in ticket #{key}: {ch.mention} — typing access refreshed.{note}", "Ticket"))
+
+
+@bot.command(name="ticketfix", aliases=["ticketrepair"])
+async def cmd_ticketfix(ctx: commands.Context, number: str = "") -> None:
+    """Repair typing access on a ticket (staff/owner).
+
+    Usage: .ticketfix [number] — run it anywhere; fix the latest open ticket
+    or the ticket with that number. Run **`.ticketsetup`** again if every
+    ticket is affected, which grants thread-send on the panel channel.
+    """
+    cfg = get_config(ctx.guild.id)
+    if not _ticket_is_staff(ctx.author, cfg):
+        await ctx.send(embed=ui.err("Only staff can fix tickets."))
+        return
+    store = _ticket_store(ctx.guild.id)
+    tickets = store["tickets"]
+    digits = "".join(c for c in (number or "") if c.isdigit())
+    if digits:
+        key = f"{int(digits):04d}"
+        rec = tickets.get(key)
+        if rec is None:
+            await ctx.send(embed=ui.err(f"No ticket #{key} found."))
+            return
+    else:
+        found = _find_ticket(ctx.guild.id, ctx.channel.id)
+        if found:
+            key, rec = found
+        else:
+            open_keys = [n for n, r in tickets.items() if r.get("status") == "open"]
+            if not open_keys:
+                await ctx.send(embed=ui.info("No open tickets to fix.", "Tickets"))
+                return
+            key = max(open_keys)
+            rec = tickets[key]
+    if rec.get("status") == "closed":
+        await ctx.send(embed=ui.err(f"Ticket #{key} is already closed."))
+        return
+    ch = ctx.guild.get_channel(rec.get("channel_id") or 0)
+    if ch is None:
+        try:
+            ch = await ctx.guild.fetch_channel(rec.get("channel_id") or 0)
+        except (discord.Forbidden, discord.HTTPException, ValueError):
+            ch = None
+    if ch is None:
+        await ctx.send(embed=ui.err(f"I couldn't find ticket #{key}'s thread — it may have been deleted."))
+        return
+    opener = ctx.guild.get_member(rec.get("owner_id") or 0)
+    readded = 0
+    invitees = _ticket_invitees(ctx.guild, cfg, opener)
+    for m in invitees:
+        try:
+            await ch.add_user(m)
+            readded += 1
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+    fixed = await _ensure_ticket_thread_access(ctx.guild, ch, cfg)
+    roles_fixed = len([r for r in fixed["roles"] if r is not None])
+    detail = (f"Ticket #{key} fixed: re-added {readded} member(s), refreshed "
+              f"typing permissions for {roles_fixed} role(s), and unlocked the thread.")
+    if fixed["errors"]:
+        detail += ("\nI couldn't update everything (the bot needs Manage "
+                   "Channel permission on the ticket channel): "
+                   + "; ".join(fixed["errors"][:3]))
+    await ctx.send(embed=ui.ok(detail, "Ticket fixed"))
 
 
 @bot.command(name="raidconfig")
