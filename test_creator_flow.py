@@ -400,6 +400,14 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Cosmetic won", card.embed.description)
         self.assertIn(res["cosmetic"], card.embed.description)
         self.assertIn("<t:", card.embed.description)
+        self.assertIn("Reroll window", card.embed.description)
+        # The public announcement names the cosmetic AND the reroll window.
+        text = creator.public_purchase_text(self.member, red, res["balance"])
+        self.assertIn(res["cosmetic"], text)
+        self.assertIn("Reroll Token (150 credits)", text)
+        self.assertIn("12 hours", text)
+        self.assertIn("to reroll", text)
+        self.assertIn("<t:", text)
 
     async def test_extra_gold_redeem(self):
         g = creator.gdata(self.guild.id)
@@ -437,6 +445,8 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(red["cosmetic"], text)
         self.assertIn("12 hours", text)
         self.assertIn("<t:", text)
+        self.assertIn("Reroll Token (150 credits)", text)
+        self.assertIn("to reroll", text)
         done = await creator.fulfill_redemption(self.guild, g, red, self.staff)
         self.assertTrue(done["ok"])
         self.assertTrue(other.dms)
@@ -485,6 +495,7 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("→", text)
         self.assertIn("12 hours", text)
         self.assertIn("<t:", text)
+        self.assertIn("one reroll used", text)
         # A second reroll on the same drop is refused.
         again = await creator.redeem(self.guild, self.member, "reroll")
         self.assertFalse(again["ok"])
@@ -540,30 +551,61 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sub2["credits"], 50)  # voucher consumed; no new mission bonus
         self.assertNotIn("double_credit_bonus", sub2)
 
-    async def test_purchases_can_stack_while_delivery_is_pending(self):
-        """Regression: an undelivered order must not lock a creator out of buying."""
+    async def test_pending_order_blocks_buying_the_same_reward_again(self):
+        """One pending order per reward: no stacking a pile of undelivered buys."""
         g = creator.gdata(self.guild.id)
         creator.add_credits(g, self.member.id, 3000, "test grant")
         creator.save()
         first = await creator.redeem(self.guild, self.member, "wheel")
         self.assertTrue(first["ok"], first)
+        again = await creator.redeem(self.guild, self.member, "wheel")
+        self.assertFalse(again["ok"])
+        self.assertIn("already have that reward pending", again["error"])
+        # A different reward can still be bought while the drop is pending.
+        cash = await creator.redeem(self.guild, self.member, "cash")
+        self.assertTrue(cash["ok"], cash)
+        cash2 = await creator.redeem(self.guild, self.member, "cash")
+        self.assertFalse(cash2["ok"])
+        self.assertIn("already have that reward pending", cash2["error"])
+        # Once staff deliver the drop, buying it again works.
+        done = await creator.fulfill_redemption(
+            self.guild, g, first["redemption"], self.staff)
+        self.assertTrue(done["ok"])
         second = await creator.redeem(self.guild, self.member, "wheel")
         self.assertTrue(second["ok"], second)
-        cash1 = await creator.redeem(self.guild, self.member, "cash")
-        cash2 = await creator.redeem(self.guild, self.member, "cash")
-        self.assertTrue(cash1["ok"], cash1)
-        self.assertTrue(cash2["ok"], cash2)
-        g = creator.gdata(self.guild.id)
-        queued = [r for r in g["redemptions"].values()
-                  if r.get("status") == "requested"]
-        self.assertEqual(len(queued), 4)
-        self.assertEqual(creator.credits(g, self.member.id), 3000 - 400 * 2 - 250 * 2)
-        # The voucher is the exception: one pending/active at a time.
+        # The voucher keeps its specific one-at-a-time messages.
         v1 = await creator.redeem(self.guild, self.member, "doublecredit")
         self.assertTrue(v1["ok"], v1)
         v2 = await creator.redeem(self.guild, self.member, "doublecredit")
         self.assertFalse(v2["ok"])
         self.assertIn("waiting to be activated", v2["error"])
+        self.assertEqual(creator.credits(g, self.member.id),
+                         3000 - 400 - 250 - 400 - 600)
+
+    async def test_purchase_announcement_also_posts_to_showcase_channel(self):
+        g = creator.gdata(self.guild.id)
+        creator.add_credits(g, self.member.id, 500, "test grant")
+        creator.save()
+        res = await creator.redeem(self.guild, self.member, "wheel")
+        self.assertTrue(res["ok"])
+        g = creator.gdata(self.guild.id)
+        red = g["redemptions"][res["id"]]
+        approved = self.guild.channels["approved"]
+        before = len(approved.sent)
+        ok = await creator.announce_purchase_publicly(
+            self.guild, red, res.get("balance"))
+        self.assertTrue(ok)
+        self.assertEqual(len(approved.sent), before + 1)
+        text = approved.sent[-1].content
+        self.assertIn(res["cosmetic"], text)
+        self.assertIn("12 hours", text)
+        self.assertIn("Reroll Token (150 credits)", text)
+        # No duplicate when the purchase already replied in the showcase channel.
+        dup = await creator.announce_purchase_publicly(
+            self.guild, red, res.get("balance"),
+            exclude_channel_id=approved.id)
+        self.assertFalse(dup)
+        self.assertEqual(len(approved.sent), before + 1)
 
     async def test_duplicate_submission_is_rejected(self):
         async def fake_inspect(url, creator_doc, settings, session=None):

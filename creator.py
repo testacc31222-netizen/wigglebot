@@ -24,7 +24,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 import aiohttp
 import discord
 
-BUILD = "2026-12-09.3"  # bump on every push; printed at startup
+BUILD = "2026-12-09.4"  # bump on every push; printed at startup
 
 bm = None
 _bot = None
@@ -2306,6 +2306,11 @@ class ShopBuyView(discord.ui.View):
             return
         g = gdata(interaction.guild_id)
         red = (g.get("redemptions") or {}).get(res["id"]) or {}
+        # Also post where everyone can see it (public showcase channel).
+        await announce_purchase_publicly(
+            interaction.guild, red, res.get("balance"),
+            exclude_channel_id=getattr(
+                getattr(interaction, "channel", None), "id", None))
         await interaction.response.send_message(
             public_purchase_text(member, red, res.get("balance")),
             mention_author=False)
@@ -2829,6 +2834,12 @@ def _staff_extra(red: dict) -> str:
         extra = _cosmetic_extra(red)
         if item == "gift" and red.get("recipient_id"):
             extra += f"\nGift for: <@{red['recipient_id']}> (paid by <@{red.get('user_id')}>)"
+        due_ts = _due_ts(red)
+        if red.get("rerolled"):
+            extra += "\n🎲 Rerolled once — no more rerolls on this drop."
+        elif due_ts:
+            extra += (f"\n🎲 Reroll window open until <t:{due_ts}:R> "
+                      "(Reroll Token, 150 credits)")
         return extra
     due = delivery_due_text(red)
     suffix = f" · {due}" if due else ""
@@ -2859,20 +2870,31 @@ def public_purchase_text(buyer, red: dict, balance=None) -> str:
                    if balance is not None else "")
     mention = getattr(buyer, "mention", None) or f"<@{red.get('user_id')}>"
     if item_id == "wheel":
+        reroll_txt = ""
+        if due:
+            reroll_txt = (f" 🎲 Changed your mind? A **Reroll Token (150 credits)** "
+                          f"swaps it — you have **12 hours** to reroll "
+                          f"(until <t:{due}:R>)!")
         return (f"🎉 {mention} just got a **Mystery Cosmetic Drop**! "
                 f"🎁 You got **{red.get('cosmetic') or red.get('wheel_prize')}**! "
-                f"⏰ Staff deliver it in-game {due_txt}. "
+                f"⏰ Staff deliver it in-game {due_txt}.{reroll_txt} "
                 f"(Request `{rid}`){balance_txt}")
     if item_id == "gift":
+        reroll_txt = ""
+        if due:
+            reroll_txt = (f" 🎲 They can swap it with a **Reroll Token (150 credits)** "
+                          f"— they have **12 hours** to reroll (until <t:{due}:R>)!")
         return (f"🎉 {mention} just **gifted a Mystery Cosmetic Drop** to "
                 f"<@{red.get('recipient_id')}>! "
                 f"🎁 They got **{red.get('cosmetic') or red.get('wheel_prize')}**! "
-                f"⏰ Staff deliver it in-game {due_txt}. "
+                f"⏰ Staff deliver it in-game {due_txt}.{reroll_txt} "
                 f"(Request `{rid}`){balance_txt}")
     if item_id == "reroll":
         return (f"🎉 {mention} used a **Reroll Token**! "
                 f"🎲 **{red.get('old_cosmetic')}** → **{red.get('cosmetic')}**! "
                 f"⏰ Staff deliver it in-game {due_txt}. "
+                f"🎲 That's your one reroll used — **{red.get('cosmetic')}** "
+                f"is the final pick! "
                 f"(Request `{rid}`){balance_txt}")
     if item_id == "gold":
         return (f"🎉 {mention} just bought **{name}**! "
@@ -2885,6 +2907,31 @@ def public_purchase_text(buyer, red: dict, balance=None) -> str:
                 f"video earns **double credits**! (Request `{rid}`){balance_txt}")
     return (f"Bought **{name}** for {fmt_int(red.get('price') or 0)} credits — "
             f"request `{rid}`.{balance_txt} Staff will follow up to deliver it.")
+
+
+async def announce_purchase_publicly(guild, red: dict, balance=None,
+                                     exclude_channel_id=None) -> bool:
+    """Post the purchase announcement where EVERYONE can see it.
+
+    Sends to the approved/showcase channel (public) when one is set, so the
+    reveal isn't limited to whoever happens to be in the channel the command
+    or button was used in. Returns True when posted. Skips when the showcase
+    channel is the channel the purchase already replied in (no duplicates).
+    """
+    try:
+        ch = await _channel(guild, "approved_channel")
+    except Exception:  # noqa: BLE001 - announcement is best-effort
+        return False
+    if ch is None:
+        return False
+    if exclude_channel_id and getattr(ch, "id", None) == exclude_channel_id:
+        return False
+    try:
+        await ch.send(public_purchase_text(None, red, balance),
+                      allowed_mentions=discord.AllowedMentions(users=True))
+    except (discord.Forbidden, discord.HTTPException):
+        return False
+    return True
 
 
 def find_item(key: str) -> dict | None:
@@ -3044,10 +3091,10 @@ async def redeem(guild, member: discord.Member, key: str, recipient=None,
             return {"ok": False, "error": err}
     if item["id"] == "reroll":
         return await _redeem_reroll(guild, g, member, item, rng=rng)
-    # Purchases may stack while staff delivery is pending — creators must never
-    # be locked out of the shop just because an earlier order is undelivered.
-    # The 2× voucher is the one exception: only one pending/active at a time,
-    # since a second could never be activated while the first is in play.
+    # One pending order per reward per creator: credits leave the balance
+    # instantly, so stacking undelivered orders would lock up a creator's
+    # credits before staff can deliver. Once it's delivered, they can buy
+    # it again. (The 2× voucher gets its own clearer messages just above.)
     if item["id"] == "doublecredit":
         if active_double_credit(g, member.id):
             return {"ok": False, "error": "You already have an active 2× Credits Voucher. "
@@ -3064,6 +3111,12 @@ async def redeem(guild, member: discord.Member, key: str, recipient=None,
     if bal < item["price"]:
         return {"ok": False, "error": f"Not enough credits ({fmt_int(bal)}/{item['price']}). "
                                       "Post another video or buy a cheaper reward."}
+    for existing in g["redemptions"].values():
+        if (str(existing.get("user_id")) == str(member.id)
+                and existing.get("item") == item["id"]
+                and existing.get("status") == "requested"):
+            return {"ok": False, "error": "You already have that reward pending. "
+                                           "Staff will deliver it soon, then you can buy it again."}
     rid = "RD-" + uuid.uuid4().hex[:6].upper()
     remaining = add_credits(g, member.id, -item["price"],
                             f"buy {item['name']} ({rid})")
@@ -3581,6 +3634,11 @@ async def cmd_creator(ctx, *, args: str = "") -> None:
             ping = ("Owner has been pinged to deliver it."
                     if res.get("owner_notified") else
                     "Staff will follow up to deliver it.")
+            # Also post where everyone can see it (public showcase channel).
+            if red:
+                await announce_purchase_publicly(
+                    ctx.guild, red, res.get("balance"),
+                    exclude_channel_id=getattr(ctx.channel, "id", None))
             await ctx.reply(
                 f"{public_purchase_text(ctx.author, red, res.get('balance'))}\n{ping}",
                 mention_author=False)

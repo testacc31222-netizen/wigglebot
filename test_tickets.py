@@ -214,6 +214,37 @@ class TicketAccessTests(unittest.IsolatedAsyncioTestCase):
         for _, kwargs in category.calls:
             self.assertTrue(kwargs.get("send_messages_in_threads"))
 
+    async def test_access_grants_category_even_when_not_synced(self):
+        guild, thread, parent, category, cfg = self._setup(synced=False)
+        parent.parent = category  # a category exists, channel not synced to it
+        result = await bot._ensure_ticket_thread_access(
+            guild, thread, cfg, parent_channel=parent)
+        self.assertTrue(parent.calls)
+        self.assertTrue(category.calls)
+        for _, kwargs in category.calls:
+            self.assertTrue(kwargs.get("send_messages_in_threads"))
+        self.assertEqual(result["errors"], [])
+
+    async def test_access_collects_errors_when_grant_fails(self):
+        guild, thread, parent, category, cfg = self._setup()
+
+        async def boom(role, **kwargs):
+            raise Exception("Missing Access")
+        parent.set_permissions = boom
+        result = await bot._ensure_ticket_thread_access(
+            guild, thread, cfg, parent_channel=parent)
+        self.assertTrue(result["errors"])
+        self.assertEqual(result["roles"], [])
+        self.assertEqual(thread.edits, [{"locked": False, "archived": False}])
+
+    async def test_access_flags_grant_that_did_not_stick(self):
+        guild, thread, parent, category, cfg = self._setup()
+        parent.overwrites_for = lambda role: NS(send_messages_in_threads=None)
+        result = await bot._ensure_ticket_thread_access(
+            guild, thread, cfg, parent_channel=parent)
+        self.assertTrue(any("did not stick" in e for e in result["errors"]))
+        self.assertEqual(result["roles"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

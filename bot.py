@@ -4596,8 +4596,11 @@ async def _ensure_ticket_thread_access(guild, thread, cfg: dict,
     targets = []
     if parent is not None:
         targets.append(parent)
+        # Grant on the category too whenever one exists — synced or not — so
+        # thread-sending keeps working even if the channel's sync setting
+        # changes, and a deny on the category can't override the channel.
         category = getattr(parent, "parent", None) or getattr(parent, "category", None)
-        if category is not None and getattr(parent, "permissions_synced", False):
+        if category is not None:
             targets.append(category)
     roles = _ticket_access_roles(guild, cfg)
     for target in targets:
@@ -4609,6 +4612,14 @@ async def _ensure_ticket_thread_access(guild, thread, cfg: dict,
                 await _maybe_await(set_permissions(
                     role, view_channel=True, send_messages_in_threads=True,
                     read_message_history=True))
+                # Verify the grant actually stuck when we can read it back.
+                overwrites_for = getattr(target, "overwrites_for", None)
+                if callable(overwrites_for):
+                    current = overwrites_for(role)
+                    if getattr(current, "send_messages_in_threads", None) is not True:
+                        result["errors"].append(
+                            f"{target} / {role}: grant did not stick")
+                        continue
                 result["roles"].append(getattr(role, "id", None))
                 result["channels"].append(getattr(target, "id", None))
             except Exception as exc:  # noqa: BLE001 - reported, never fatal
@@ -4667,7 +4678,10 @@ async def _ticket_create(guild, user, subject: str, fallback_channel=None):
     failed_priority = [m for m in failed if getattr(m, "id", None) in priority_ids]
     # Make sure opener + staff can actually SEND in the thread (read-only
     # panel channels otherwise leave everyone able to view but unable to type).
-    await _ensure_ticket_thread_access(guild, thread, cfg, parent_channel=ch)
+    # Automatic on every new ticket — `.ticketfix` is only needed for tickets
+    # opened before this ran, or if this ever reports an error.
+    access = await _ensure_ticket_thread_access(guild, thread, cfg, parent_channel=ch)
+    access_errors = access.get("errors") or []
     store["tickets"][f"{num:04d}"] = {
         "channel_id": thread.id, "owner_id": user.id, "subject": subject,
         "status": "open", "created": time.time(), "closed": None, "closer": None,
@@ -4693,6 +4707,18 @@ async def _ticket_create(guild, user, subject: str, fallback_channel=None):
         except (discord.Forbidden, discord.HTTPException):
             pass
         await send_log(guild, f"Ticket #{num:04d}: failed to add priority staff ({names}) to the thread")
+    if access_errors:
+        detail = "; ".join(str(e) for e in access_errors[:2])
+        try:
+            await thread.send(
+                "⚠️ I couldn't fully set typing permissions for this ticket "
+                f"({detail}). The bot needs the **Manage Channel** permission "
+                f"on the ticket channel — once that's granted, staff can retry "
+                f"with `{PREFIX}ticketfix`.",
+                allowed_mentions=discord.AllowedMentions.none())
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+        await send_log(guild, f"Ticket #{num:04d}: typing-permission grants failed ({detail})")
     track(guild.id, "ticket", action="open", number=num)
     await send_log(guild, f"Ticket #{num:04d} opened by {user} (`{user.id}`): {subject}")
     return thread, None
