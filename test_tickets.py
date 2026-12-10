@@ -66,11 +66,15 @@ class TicketTests(unittest.TestCase):
             invitees = bot._ticket_invitees(guild, cfg, opener, staff_role)
             ids = [m.id for m in invitees]
 
-            self.assertEqual(ids[:4], [1, 100, 200, 300])
-            self.assertEqual(len(ids), 4 + 50)  # staff-role tail capped at 50
+            # Only opener + server owner are priority now. Bot owners (200) and
+            # admins (300) are NOT auto-added — they got pinged on every ticket.
+            self.assertEqual(ids[:2], [1, 100])
+            self.assertNotIn(200, ids)
+            self.assertNotIn(300, ids)
+            self.assertEqual(len(ids), 2 + 50)  # staff-role tail capped at 50
             self.assertIn(1049, ids)
             self.assertNotIn(1059, ids)
-            self.assertTrue({100, 200, 300} <= bot._ticket_priority_ids(guild, opener))
+            self.assertEqual(bot._ticket_priority_ids(guild, opener), {1, 100})
         finally:
             bot.OWNER_IDS.discard(200)
 
@@ -90,6 +94,24 @@ class TicketTests(unittest.TestCase):
         invitees = bot._ticket_invitees(guild, {"ticket_staff_role_id": 42},
                                         opener, staff_role)
         self.assertEqual([m.id for m in invitees], [1, 100])
+
+    def test_support_ping_only_pings_staff_support_role(self):
+        support = NS(id=1580366184774111414, mention="<@&1580366184774111414>")
+        guild = NS(get_role=lambda rid: support if rid == 1580366184774111414 else None)
+        content, allowed = bot._ticket_support_ping(
+            guild, {"ticket_staff_role_id": 1580366184774111414})
+        self.assertEqual(content, "<@&1580366184774111414>")
+        self.assertFalse(allowed.everyone)
+        self.assertFalse(allowed.users)
+        self.assertIn(1580366184774111414, allowed.roles)
+
+    def test_support_ping_silent_without_support_role(self):
+        guild = NS(get_role=lambda rid: None)
+        content, allowed = bot._ticket_support_ping(guild, {"ticket_staff_role_id": 42})
+        self.assertEqual(content, "")
+        self.assertFalse(allowed.everyone)
+        self.assertFalse(allowed.users)
+        self.assertFalse(allowed.roles)
 
     # ---- anti-spam: one open ticket per member + cooldown ----
 

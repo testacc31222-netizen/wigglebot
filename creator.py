@@ -24,7 +24,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 import aiohttp
 import discord
 
-BUILD = "2026-12-09.6"  # bump on every push; printed at startup
+BUILD = "2026-12-09.7"  # bump on every push; printed at startup
 
 bm = None
 _bot = None

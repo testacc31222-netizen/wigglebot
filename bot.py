@@ -505,7 +505,7 @@ def account_age_days(member: discord.Member) -> float:
 
 
 async def send_log(guild: discord.Guild, message: str, embed: discord.Embed | None = None,
-                   event: str | None = None) -> None:
+                   event: str | None = None, allowed_mentions=None) -> None:
     cfg = get_config(guild.id)
     if event:
         track(guild.id, "mod", action=event)
@@ -524,9 +524,9 @@ async def send_log(guild: discord.Guild, message: str, embed: discord.Embed | No
         return
     try:
         if embed:
-            await channel.send(message, embed=embed)
+            await channel.send(message, embed=embed, allowed_mentions=allowed_mentions)
         else:
-            await channel.send(message)
+            await channel.send(message, allowed_mentions=allowed_mentions)
     except discord.Forbidden:
         pass
 
@@ -4446,27 +4446,38 @@ def _ticket_members(guild) -> list:
     return list(members)
 
 
+def _ticket_support_ping(guild, cfg: dict):
+    """(content, allowed_mentions) that ping ONLY the Staff Support role.
+
+    Ticket-open alerts must never ping @everyone, devs, or random admins —
+    only members of the configured support role (`ticket_staff_role_id`).
+    With no support role configured this pings nobody at all."""
+    role = None
+    get_role = getattr(guild, "get_role", None)
+    if callable(get_role):
+        try:
+            role = get_role((cfg or {}).get("ticket_staff_role_id") or 0)
+        except Exception:
+            role = None
+    if role is None or not getattr(role, "id", None):
+        return "", discord.AllowedMentions.none()
+    return (getattr(role, "mention", None) or f"<@&{role.id}>",
+            discord.AllowedMentions(everyone=False, users=False,
+                                    roles=[role.id], replied_user=False))
+
+
 def _ticket_priority_ids(guild, opener=None) -> set:
-    """People who must ALWAYS see a ticket: opener, server owner, bot
-    owners, and admins. Private threads are invite-only, so anyone missing
-    from this list (and the staff-role tail) simply cannot see the ticket."""
+    """People auto-added to every ticket besides the Staff Support role:
+    the opener and the server owner. Devs, bot owners and other admins are
+    deliberately NOT auto-added — being added to a private thread notifies
+    them every time a ticket opens. They can still `.ticketjoin` (or be
+    `.ticketadd`-ed) when actually needed."""
     ids = set()
     if opener is not None and getattr(opener, "id", None):
         ids.add(opener.id)
     owner_id = getattr(guild, "owner_id", None)
     if owner_id:
         ids.add(int(owner_id))
-    ids.update(int(x) for x in OWNER_IDS)
-    for m in _ticket_members(guild):
-        mid = getattr(m, "id", None)
-        if not mid or getattr(m, "bot", False):
-            continue
-        try:
-            perms = m.guild_permissions
-            if perms.administrator or perms.manage_guild:
-                ids.add(mid)
-        except Exception:
-            pass
     bot_id = getattr(getattr(bot, "user", None), "id", 0)
     if bot_id:
         ids.discard(bot_id)
@@ -4474,10 +4485,10 @@ def _ticket_priority_ids(guild, opener=None) -> set:
 
 
 def _ticket_invitees(guild, cfg: dict, opener, staff_role=None, staff_limit: int = 50) -> list:
-    """Ordered, de-duped invite list: opener → owner → bot owners → admins
-    → staff-role members (capped). Priority people are added even when the
-    staff role is huge — the old code only invited `role.members[:50]`, so
-    an owner/admin outside that role never saw the ticket at all."""
+    """Ordered, de-duped invite list: opener → server owner → Staff
+    Support role members (capped). Only these people get added (and thus
+    notified) when a ticket opens — devs/bot owners/admins are NOT
+    auto-added anymore; they can `.ticketjoin` when needed."""
     seen = set()
     out = []
 
@@ -4503,16 +4514,6 @@ def _ticket_invitees(guild, cfg: dict, opener, staff_role=None, staff_limit: int
     if owner_attr is not None and getattr(owner_attr, "id", None) == owner_id:
         _add(owner_attr)
     members = _ticket_members(guild)
-    for m in members:
-        if getattr(m, "id", None) in OWNER_IDS:
-            _add(m)
-    for m in members:
-        try:
-            perms = m.guild_permissions
-            if perms.administrator or perms.manage_guild:
-                _add(m)
-        except Exception:
-            pass
     role = staff_role
     if role is None:
         get_role = getattr(guild, "get_role", None)
@@ -4744,8 +4745,11 @@ async def _ticket_create(guild, user, subject: str, fallback_channel=None):
         f"Use `{PREFIX}ticketclose` to close it.",
         "info",
     )
+    # Ping ONLY Staff Support — never @everyone/devs/opener.
+    ping_content, ping_mentions = _ticket_support_ping(guild, cfg)
     try:
-        await thread.send(embed=em, allowed_mentions=discord.AllowedMentions(users=True))
+        await thread.send(content=ping_content or None, embed=em,
+                          allowed_mentions=ping_mentions)
     except (discord.Forbidden, discord.HTTPException):
         pass
     if failed_priority:
@@ -4757,7 +4761,8 @@ async def _ticket_create(guild, user, subject: str, fallback_channel=None):
                 allowed_mentions=discord.AllowedMentions.none())
         except (discord.Forbidden, discord.HTTPException):
             pass
-        await send_log(guild, f"Ticket #{num:04d}: failed to add priority staff ({names}) to the thread")
+        await send_log(guild, f"Ticket #{num:04d}: failed to add priority staff ({names}) to the thread",
+                       allowed_mentions=discord.AllowedMentions.none())
     if access_errors:
         detail = "; ".join(str(e) for e in access_errors[:2])
         try:
@@ -4769,9 +4774,11 @@ async def _ticket_create(guild, user, subject: str, fallback_channel=None):
                 allowed_mentions=discord.AllowedMentions.none())
         except (discord.Forbidden, discord.HTTPException):
             pass
-        await send_log(guild, f"Ticket #{num:04d}: typing-permission grants failed ({detail})")
+        await send_log(guild, f"Ticket #{num:04d}: typing-permission grants failed ({detail})",
+                       allowed_mentions=discord.AllowedMentions.none())
     track(guild.id, "ticket", action="open", number=num)
-    await send_log(guild, f"Ticket #{num:04d} opened by {user} (`{user.id}`): {subject}")
+    await send_log(guild, f"Ticket #{num:04d} opened by {user} (`{user.id}`): {sanitize_mentions(subject)}",
+                   allowed_mentions=discord.AllowedMentions.none())
     return thread, None
 
 
@@ -4800,7 +4807,8 @@ async def _ticket_close(guild, channel, user, reason: str = "") -> str | None:
     logch = guild.get_channel(cfg.get("ticket_log_channel_id") or 0)
     if logch is not None:
         try:
-            await logch.send(transcript[:1900])
+            await logch.send(transcript[:1900],
+                             allowed_mentions=discord.AllowedMentions.none())
         except (discord.Forbidden, discord.HTTPException):
             pass
     try:
